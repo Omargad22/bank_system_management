@@ -1,0 +1,8 @@
+account_number,name,account_type,deposit
+1200,MOHAMED,S,52500
+1000,Omar,s,6497.5
+1300,mahmoud,s,10601.0
+1301,osama,s,100
+1302,mohamed,s,10000
+1303,hassan ,S,10000
+1304,hassan,S,600.0
