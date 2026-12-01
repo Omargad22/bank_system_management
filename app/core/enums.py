@@ -1,0 +1,67 @@
+"""Domain enumerations for account types, statuses, transactions, and auditing."""
+
+from enum import StrEnum
+
+
+class AccountType(StrEnum):
+    """Supported bank account types."""
+
+    SAVINGS = "SAVINGS"
+    CURRENT = "CURRENT"
+
+
+class AccountStatusCode(StrEnum):
+    """Lifecycle status codes for bank accounts."""
+
+    PENDING = "PENDING"
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+    CLOSED = "CLOSED"
+
+
+class TransactionTypeCode(StrEnum):
+    """All supported banking operation and transaction type codes."""
+
+    ACCOUNT_CREATION = "ACCOUNT_CREATION"
+    ACCOUNT_CLOSURE = "ACCOUNT_CLOSURE"
+    ACCOUNT_ACTIVATION = "ACCOUNT_ACTIVATION"
+    ACCOUNT_SUSPENSION = "ACCOUNT_SUSPENSION"
+    CASH_DEPOSIT = "CASH_DEPOSIT"
+    CASH_WITHDRAWAL = "CASH_WITHDRAWAL"
+    INTERNAL_TRANSFER_OUT = "INTERNAL_TRANSFER_OUT"
+    INTERNAL_TRANSFER_IN = "INTERNAL_TRANSFER_IN"
+    INTERBANK_TRANSFER = "INTERBANK_TRANSFER"
+    BALANCE_INQUIRY = "BALANCE_INQUIRY"
+    TRANSACTION_HISTORY = "TRANSACTION_HISTORY"
+    STATEMENT_GENERATION = "STATEMENT_GENERATION"
+    CURRENCY_CONVERSION = "CURRENCY_CONVERSION"
+    INTEREST_CALCULATION = "INTEREST_CALCULATION"
+    INTEREST_CREDIT = "INTEREST_CREDIT"
+    SERVICE_FEE = "SERVICE_FEE"
+    REFUND = "REFUND"
+    TRANSACTION_REVERSAL = "TRANSACTION_REVERSAL"
+    DAILY_LIMIT_VALIDATION = "DAILY_LIMIT_VALIDATION"
+    MINIMUM_BALANCE_VALIDATION = "MINIMUM_BALANCE_VALIDATION"
+    ACCOUNT_UPDATE = "ACCOUNT_UPDATE"
+
+
+class TransactionStatus(StrEnum):
+    """Execution status of a recorded transaction."""
+
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    REVERSED = "REVERSED"
+
+
+class AuditAction(StrEnum):
+    """Categorized audit log actions."""
+
+    CREATE = "CREATE"
+    UPDATE = "UPDATE"
+    STATUS_CHANGE = "STATUS_CHANGE"
+    TRANSACTION = "TRANSACTION"
+    REVERSAL = "REVERSAL"
+    REFUND = "REFUND"
+    AUTH_SUCCESS = "AUTH_SUCCESS"
+    AUTH_FAILURE = "AUTH_FAILURE"
+    VALIDATION_CHECK = "VALIDATION_CHECK"
