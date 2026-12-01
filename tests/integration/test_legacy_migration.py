@@ -332,8 +332,9 @@ def test_banking_cli_extended_operations_admin_and_eof(
                 "4",  # Account Administration
                 "1",  # Activate account
                 acc1.account_number,
-                "3",  # Set PIN via admin
+                "3",  # Set PIN via admin (requires current PIN because one is configured)
                 acc1.account_number,
+                "4321",
                 "2468",
                 "4",  # Back to main menu
                 "20",  # Invalid main menu choice -> non-crash
@@ -383,4 +384,76 @@ def test_banking_cli_extended_operations_admin_and_eof(
     assert f"Account {zero_acc.account_number} has been CLOSED." in eof_out
     assert "Exiting Bank System Management Engine." in eof_out
     assert service.get_balance(zero_acc.account_number).status == AccountStatusCode.CLOSED
+
+
+def test_banking_cli_rejects_unauthenticated_pin_overwrite_and_cross_account_ops(
+    db_manager: DatabaseManager,
+    default_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI blocks unauthenticated PIN overwrites and cross-account refund/reversal."""
+    from app.cli.interface import BankingCLI
+
+    service = BankingService(db_manager, default_settings)
+    _, owner_acc = service.create_account(
+        full_name="Owner User",
+        account_type=AccountType.SAVINGS,
+        initial_deposit=Decimal("1000.00"),
+        pin="1234",
+    )
+    _, other_acc = service.create_account(
+        full_name="Other User",
+        account_type=AccountType.SAVINGS,
+        initial_deposit=Decimal("1000.00"),
+        pin="5678",
+    )
+    _, legacy_no_pin = service.create_account(
+        full_name="Legacy User",
+        account_type=AccountType.SAVINGS,
+        initial_deposit=Decimal("500.00"),
+        pin=None,
+    )
+    other_fee = service.deduct_service_fee(other_acc.account_number, Decimal("50.00"))
+    other_dep = service.deposit(other_acc.account_number, Decimal("200.00"))
+
+    cli = BankingCLI(service)
+    stream = io.StringIO(
+        "\n".join(
+            [
+                "4",  # Account Administration
+                "3",  # Attempt overwrite on owner_acc with wrong current PIN
+                owner_acc.account_number,
+                "9999",
+                "3",  # Initial PIN setup allowed on PIN-less legacy account
+                legacy_no_pin.account_number,
+                "7777",
+                "4",  # Back to main menu
+                "2",  # Log in as owner_acc (still PIN 1234)
+                owner_acc.account_number,
+                "1234",
+                "13",  # Attempt refund of other_acc's fee UID
+                other_fee.transaction_uid,
+                "14",  # Attempt reversal of other_acc's deposit UID
+                other_dep.transaction_uid,
+                "19",  # Return to main menu
+                "5",  # Exit
+            ]
+        )
+        + "\n"
+    )
+    monkeypatch.setattr("sys.stdin", stream)
+    cli.run()
+    out = capsys.readouterr().out
+
+    assert "AUTHENTICATION_ERROR" in out
+    assert f"PIN updated for account {legacy_no_pin.account_number}." in out
+    assert f"Transaction {other_fee.transaction_uid} does not belong to account {owner_acc.account_number}." in out
+    assert f"Transaction {other_dep.transaction_uid} does not belong to account {owner_acc.account_number}." in out
+
+    # Original PINs and other account's balance remain intact
+    assert service.authenticate_account(owner_acc.account_number, "1234").account_number == owner_acc.account_number
+    assert service.authenticate_account(legacy_no_pin.account_number, "7777").account_number == legacy_no_pin.account_number
+    assert service.get_balance(other_acc.account_number).balance == Decimal("1150.00")
+    assert service.get_balance(owner_acc.account_number).balance == Decimal("1000.00")
 

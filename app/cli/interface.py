@@ -5,8 +5,15 @@ from __future__ import annotations
 from typing import Callable
 
 from app.core.enums import AccountType
-from app.exceptions.banking import BankingError, ValidationError
+from app.exceptions.banking import (
+    AccountNotFoundError,
+    BankingError,
+    TransactionNotFoundError,
+    ValidationError,
+)
 from app.models.domain import Account
+from app.repositories.account_repository import AccountRepository
+from app.repositories.transaction_repository import TransactionRepository
 from app.services.banking_service import BankingService
 
 _ACCOUNT_TYPE_ALIASES: dict[str, str] = {
@@ -175,9 +182,28 @@ class BankingCLI:
             elif choice == "3":
                 def _set_pin() -> None:
                     acct_num = self._prompt("Account Number: ")
+                    if not acct_num:
+                        raise ValidationError("Account number must be a non-empty string.")
+                    with self.service.db_manager.session() as session:
+                        acct_model = AccountRepository(session).get_by_account_number(
+                            acct_num
+                        )
+                        if acct_model is None:
+                            raise AccountNotFoundError(
+                                f"Account {acct_num!r} was not found.",
+                                details={"account_number": acct_num},
+                            )
+                        has_pin = bool(acct_model.pin_hash)
+
+                    if has_pin:
+                        current_pin = self._prompt("Current PIN: ")
+                        self.service.authenticate_account(acct_num, current_pin)
+
                     new_pin = self._prompt("New 4-8 Digit PIN: ")
                     _, updated = self.service.update_account_info(
-                        acct_num, pin=new_pin, actor="admin"
+                        acct_num,
+                        pin=new_pin,
+                        actor="customer" if has_pin else "admin",
                     )
                     print(f"PIN updated for account {updated.account_number}.")
 
@@ -308,8 +334,34 @@ class BankingCLI:
             f"New Balance: {txn.balance_after} {txn.currency}"
         )
 
-    def _handle_refund(self) -> None:
-        uid = self._prompt("Original Transaction UID: ")
+    def _require_owned_transaction(self, acct_num: str, transaction_uid: str) -> str:
+        uid = transaction_uid.strip()
+        if not uid:
+            raise ValidationError("transaction_uid must be a non-empty string.")
+        with self.service.db_manager.session() as session:
+            acct_model = AccountRepository(session).get_by_account_number(acct_num)
+            if acct_model is None:
+                raise AccountNotFoundError(
+                    f"Account {acct_num!r} was not found.",
+                    details={"account_number": acct_num},
+                )
+            txn_model = TransactionRepository(session).get_by_uid(uid)
+            if txn_model is None:
+                raise TransactionNotFoundError(
+                    f"Transaction {uid!r} was not found.",
+                    details={"transaction_uid": uid},
+                )
+            if txn_model.account_id != acct_model.id:
+                raise ValidationError(
+                    f"Transaction {uid} does not belong to account {acct_num}.",
+                    details={"transaction_uid": uid, "account_number": acct_num},
+                )
+        return uid
+
+    def _handle_refund(self, acct_num: str) -> None:
+        uid = self._require_owned_transaction(
+            acct_num, self._prompt("Original Transaction UID: ")
+        )
         amount = self._prompt_optional("Refund Amount (Enter for full remaining): ")
         reason = self._prompt_optional("Reason (optional): ") or "Refund"
         txn = self.service.process_refund(
@@ -320,8 +372,10 @@ class BankingCLI:
             f"New Balance: {txn.balance_after} {txn.currency}"
         )
 
-    def _handle_reversal(self) -> None:
-        uid = self._prompt("Original Transaction UID to reverse: ")
+    def _handle_reversal(self, acct_num: str) -> None:
+        uid = self._require_owned_transaction(
+            acct_num, self._prompt("Original Transaction UID to reverse: ")
+        )
         reason = self._prompt_optional("Reason (optional): ") or "Reversal"
         revs = self.service.reverse_transaction(uid, reason=reason, actor="customer")
         for rev in revs:
@@ -425,9 +479,9 @@ class BankingCLI:
             elif choice == "12":
                 self._run_guarded(lambda: self._handle_service_fee(acct_num))
             elif choice == "13":
-                self._run_guarded(self._handle_refund)
+                self._run_guarded(lambda: self._handle_refund(acct_num))
             elif choice == "14":
-                self._run_guarded(self._handle_reversal)
+                self._run_guarded(lambda: self._handle_reversal(acct_num))
             elif choice == "15":
                 self._run_guarded(lambda: self._handle_validate_daily_limit(acct_num))
             elif choice == "16":
