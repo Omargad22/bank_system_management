@@ -58,7 +58,8 @@ class CustomerModel(Base):
 
     accounts: Mapped[list["BankAccountModel"]] = relationship(
         back_populates="customer",
-        cascade="all, delete-orphan",
+        cascade="save-update, merge",
+        passive_deletes="all",
     )
 
 

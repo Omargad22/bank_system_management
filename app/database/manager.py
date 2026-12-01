@@ -181,21 +181,26 @@ class DatabaseManager:
     @contextmanager
     def transaction(self) -> Iterator[Session]:
         """Provide an ACID transactional Session with SQLite write serialization."""
+        acquired = False
         if self.is_sqlite:
             self._sqlite_write_lock.acquire()
+            acquired = True
 
-        session = self._session_factory()
+        session: Session | None = None
         try:
+            session = self._session_factory()
             if self.is_sqlite:
                 self._begin_sqlite_immediate(session)
             yield session
             session.commit()
         except Exception:
-            session.rollback()
+            if session is not None:
+                session.rollback()
             raise
         finally:
-            session.close()
-            if self.is_sqlite:
+            if session is not None:
+                session.close()
+            if acquired:
                 self._sqlite_write_lock.release()
 
     def dispose(self) -> None:

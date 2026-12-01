@@ -415,3 +415,76 @@ def test_sqlite_lock_retry_recovers_and_raises_on_exhaustion(
         assert exhausted._conn.calls == 3
     finally:
         manager.dispose()
+
+
+def test_deleting_customer_with_existing_account_is_restricted(
+    db_manager: DatabaseManager,
+) -> None:
+    with db_manager.transaction() as session:
+        status = session.scalar(
+            select(AccountStatusModel).where(
+                AccountStatusModel.code == AccountStatusCode.ACTIVE.value
+            )
+        )
+        assert status is not None
+        customer = CustomerModel(
+            customer_code="CUST-RESTRICT-1",
+            full_name="Protected Customer",
+        )
+        session.add(customer)
+        session.flush()
+        account = BankAccountModel(
+            account_number="77770001",
+            customer_id=customer.id,
+            account_type=AccountType.SAVINGS.value,
+            currency="EGP",
+            balance=Decimal("250.00"),
+            minimum_balance=Decimal("0.00"),
+            daily_limit=Decimal("50000.00"),
+            overdraft_limit=Decimal("0.00"),
+            interest_rate=Decimal("0.0850"),
+            status_id=status.id,
+        )
+        session.add(account)
+        customer_id = customer.id
+
+    with pytest.raises(IntegrityError):
+        with db_manager.transaction() as session:
+            loaded_customer = session.get(CustomerModel, customer_id)
+            assert loaded_customer is not None
+            # Access relationship to verify ORM does not issue cascade delete
+            assert len(loaded_customer.accounts) == 1
+            session.delete(loaded_customer)
+
+    with db_manager.session() as session:
+        assert session.get(CustomerModel, customer_id) is not None
+        assert session.scalar(
+            select(BankAccountModel).where(BankAccountModel.account_number == "77770001")
+        ) is not None
+
+
+def test_transaction_releases_lock_if_session_factory_raises(
+    db_manager: DatabaseManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _broken_factory() -> Session:
+        raise RuntimeError("session creation failed")
+
+    monkeypatch.setattr(db_manager, "_session_factory", _broken_factory)
+
+    with pytest.raises(RuntimeError, match="session creation failed"):
+        with db_manager.transaction():
+            pass  # pragma: no cover
+
+    acquired_from_other_thread = False
+
+    def _probe_lock() -> None:
+        nonlocal acquired_from_other_thread
+        if db_manager._sqlite_write_lock.acquire(timeout=1.0):
+            acquired_from_other_thread = True
+            db_manager._sqlite_write_lock.release()
+
+    probe = threading.Thread(target=_probe_lock)
+    probe.start()
+    probe.join()
+    assert acquired_from_other_thread is True
