@@ -71,6 +71,8 @@ def test_alembic_upgrade_creates_all_tables_indexes_and_foreign_keys(tmp_path: P
         txn_indexes = {idx["name"] for idx in inspector.get_indexes("transactions")}
         assert "ix_transactions_account_created" in txn_indexes
         assert "ix_transactions_account_type_created" in txn_indexes
+        assert "ix_transactions_counterparty_account_id" in txn_indexes
+        assert "ix_transactions_related_transaction_id" in txn_indexes
 
         audit_indexes = {idx["name"] for idx in inspector.get_indexes("audit_logs")}
         assert "ix_audit_logs_entity" in audit_indexes
@@ -488,3 +490,37 @@ def test_transaction_releases_lock_if_session_factory_raises(
     probe.start()
     probe.join()
     assert acquired_from_other_thread is True
+
+
+def test_alembic_and_init_db_handle_percent_encoded_urls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from config.settings import get_settings
+
+    # 1. scripts/init_db.initialize_database with a URL containing %40
+    db_path_init = tmp_path / "init%40db.db"
+    url_init = _sqlite_url(db_path_init)
+    mgr = initialize_database(database_url=url_init, use_alembic=True)
+    try:
+        with mgr.session() as session:
+            assert len(session.scalars(select(AccountStatusModel)).all()) == 4
+    finally:
+        mgr.dispose()
+
+    # 2. migrations/env.py resolving DATABASE_URL containing %40 via Settings
+    db_path_env = tmp_path / "env%40db.db"
+    url_env = _sqlite_url(db_path_env)
+    monkeypatch.setenv("DATABASE_URL", url_env)
+    get_settings.cache_clear()
+    try:
+        cfg = Config(str(ALEMBIC_INI))
+        command.upgrade(cfg, "head")
+        env_mgr = DatabaseManager(url_env)
+        try:
+            inspector = inspect(env_mgr.engine)
+            assert "bank_accounts" in set(inspector.get_table_names())
+        finally:
+            env_mgr.dispose()
+    finally:
+        get_settings.cache_clear()

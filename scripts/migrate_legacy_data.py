@@ -21,6 +21,7 @@ from app.services.banking_service import BankingService
 from config.settings import get_settings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LEGACY_ARCHIVE_IDEMPOTENCY_PREFIX = "legacy-archive-row-"
 
 _ACCOUNT_TYPE_MAP: dict[str, AccountType] = {
     "S": AccountType.SAVINGS,
@@ -221,7 +222,7 @@ def _import_archive_transactions(
                         account_map[candidate] = found
 
         for line_no, row in archive_rows:
-            idem_key = f"legacy-archive-row-{line_no}"
+            idem_key = f"{LEGACY_ARCHIVE_IDEMPOTENCY_PREFIX}{line_no}"
             if txn_repo.get_by_idempotency_key(idem_key) is not None:
                 summary.transactions_skipped += 1
                 continue

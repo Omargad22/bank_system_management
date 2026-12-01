@@ -25,7 +25,7 @@ def initialize_database(
 
     if use_alembic and not manager.is_memory_sqlite:
         alembic_cfg = Config(str(DEFAULT_ALEMBIC_INI))
-        alembic_cfg.set_main_option("sqlalchemy.url", resolved_url)
+        alembic_cfg.set_main_option("sqlalchemy.url", resolved_url.replace("%", "%%"))
         command.upgrade(alembic_cfg, "head")
     else:
         manager.create_tables()

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, not_, select, update
 from sqlalchemy.orm import joinedload, selectinload
 
 from app.core.enums import AccountStatusCode, AccountType
@@ -256,11 +256,47 @@ class AccountRepository(BaseRepository):
         return account_model
 
     def generate_next_account_number(self) -> str:
-        """Generate the next unique numeric account number."""
+        """Generate the next unique ASCII-numeric account number."""
+        bind = self.session.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else ""
+        trimmed = func.ltrim(BankAccountModel.account_number, "0")
+
+        digit_filter: tuple[Any, ...] | None = None
+        if dialect_name == "sqlite":
+            digit_filter = (
+                BankAccountModel.account_number != "",
+                not_(
+                    BankAccountModel.account_number.op(
+                        "GLOB", is_comparison=True
+                    )("*[^0-9]*")
+                ),
+            )
+        elif dialect_name == "postgresql":
+            digit_filter = (
+                BankAccountModel.account_number.op(
+                    "~", is_comparison=True
+                )("^[0123456789]+$"),
+            )
+
+        if digit_filter is not None:
+            stmt = (
+                select(BankAccountModel.account_number)
+                .where(*digit_filter)
+                .order_by(func.length(trimmed).desc(), trimmed.desc())
+                .limit(1)
+            )
+            candidate = self.session.scalar(stmt)
+            parsed = (
+                int(candidate)
+                if candidate and candidate.isascii() and candidate.isdigit()
+                else 0
+            )
+            return str(max(_DEFAULT_ACCOUNT_NUMBER_FLOOR, parsed) + 1)
+
         existing = self.session.scalars(select(BankAccountModel.account_number)).all()
         max_num = _DEFAULT_ACCOUNT_NUMBER_FLOOR
         for num in existing:
-            if num.isdigit():
+            if num.isascii() and num.isdigit():
                 parsed = int(num)
                 if parsed > max_num:
                     max_num = parsed

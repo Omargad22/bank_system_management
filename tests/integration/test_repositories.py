@@ -80,6 +80,19 @@ def test_customer_and_account_crud_and_number_generation(db_manager: DatabaseMan
         assert account.status_ref.code == AccountStatusCode.SUSPENDED.value
 
 
+def test_generate_next_account_number_ignores_non_ascii_and_handles_varying_lengths(
+    db_manager: DatabaseManager,
+) -> None:
+    _create_customer_and_account(db_manager, account_number="²³")
+    _create_customer_and_account(db_manager, account_number="١٢٣")
+    _create_customer_and_account(db_manager, account_number="ACC-9999999")
+    _create_customer_and_account(db_manager, account_number="00000005")
+    _create_customer_and_account(db_manager, account_number="999999")
+
+    with db_manager.session() as session:
+        assert AccountRepository(session).generate_next_account_number() == "1000000"
+
+
 def test_get_many_for_update_ordered_returns_sorted_accounts(db_manager: DatabaseManager) -> None:
     _create_customer_and_account(db_manager, account_number="200002")
     _create_customer_and_account(db_manager, account_number="100001")

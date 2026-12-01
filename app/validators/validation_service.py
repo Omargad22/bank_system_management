@@ -46,7 +46,6 @@ _REVERSIBLE_TRANSACTION_TYPES: frozenset[TransactionTypeCode] = frozenset(
 _REFUNDABLE_TRANSACTION_TYPES: frozenset[TransactionTypeCode] = frozenset(
     {
         TransactionTypeCode.CASH_WITHDRAWAL,
-        TransactionTypeCode.INTERNAL_TRANSFER_OUT,
         TransactionTypeCode.INTERBANK_TRANSFER,
         TransactionTypeCode.SERVICE_FEE,
     }

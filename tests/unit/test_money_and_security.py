@@ -99,6 +99,13 @@ class TestCurrencyConverter:
         with pytest.raises(CurrencyConversionError):
             converter.convert(amount, "USD", "EGP")
 
+    @pytest.mark.parametrize("amount", [Decimal("0.01"), Decimal("0.20")])
+    def test_convert_rejects_amount_that_quantizes_to_zero(
+        self, converter: CurrencyConverter, amount: Decimal
+    ) -> None:
+        with pytest.raises(CurrencyConversionError, match="rounds to zero"):
+            converter.convert(amount, "EGP", "USD")
+
     def test_converter_rejects_invalid_rates(self) -> None:
         with pytest.raises(CurrencyConversionError):
             CurrencyConverter({"USD": Decimal("0")})

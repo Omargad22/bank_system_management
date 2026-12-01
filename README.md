@@ -97,7 +97,7 @@ audit_logs (polymorphic entity_type + entity_id trail, indexed on entity_type, e
 | `account_statuses` | Lookup table for lifecycle statuses | `id` (PK), `code` (`UNIQUE`: `PENDING`, `ACTIVE`, `SUSPENDED`, `CLOSED`), `description` |
 | `transaction_types` | Lookup table for operation types | `id` (PK), `code` (`UNIQUE`, 21 codes covering all 20 operations), `description`, `is_monetary` |
 | `bank_accounts` | Account balances, limits, and locking state | `id` (PK), `account_number` (`UNIQUE`), `customer_id` (`FK -> customers.id`, `RESTRICT`), `status_id` (`FK -> account_statuses.id`, `RESTRICT`), `account_type`, `currency`, `balance` (`NUMERIC(18,2)`), `minimum_balance`, `daily_limit`, `overdraft_limit`, `interest_rate` (`NUMERIC(6,4)`), `pin_hash`, `version`; `CHECK` constraints: `balance + overdraft_limit >= 0`, `minimum_balance >= 0`, `daily_limit >= 0`, `overdraft_limit >= 0`, `interest_rate >= 0`, `version >= 1` |
-| `transactions` | Immutable financial ledger and non-monetary event log | `id` (PK), `transaction_uid` (`UNIQUE`), `reference_code` (`UNIQUE`), `idempotency_key` (`UNIQUE`, nullable), `account_id` (`FK -> bank_accounts.id`, `RESTRICT`), `counterparty_account_id` (`FK -> bank_accounts.id`, `RESTRICT`, nullable), `transaction_type_id` (`FK -> transaction_types.id`, `RESTRICT`), `related_transaction_id` (`FK -> transactions.id`, `RESTRICT`, nullable), `amount` (`CHECK amount >= 0`), `currency`, `converted_amount`, `target_currency`, `exchange_rate` (`NUMERIC(18,6)`), `balance_before`, `balance_after`, `status`, `created_at`; composite indexes `ix_transactions_account_created` and `ix_transactions_account_type_created` |
+| `transactions` | Immutable financial ledger and non-monetary event log | `id` (PK), `transaction_uid` (`UNIQUE`), `reference_code` (`UNIQUE`), `idempotency_key` (`UNIQUE`, nullable), `account_id` (`FK -> bank_accounts.id`, `RESTRICT`, indexed), `counterparty_account_id` (`FK -> bank_accounts.id`, `RESTRICT`, nullable, indexed), `transaction_type_id` (`FK -> transaction_types.id`, `RESTRICT`, indexed), `related_transaction_id` (`FK -> transactions.id`, `RESTRICT`, nullable, indexed), `amount` (`CHECK amount >= 0`), `currency`, `converted_amount`, `target_currency`, `exchange_rate` (`NUMERIC(18,6)`), `balance_before`, `balance_after`, `status`, `created_at`; composite indexes `ix_transactions_account_created` and `ix_transactions_account_type_created` |
 | `audit_logs` | Audit trail for creates, updates, auth, validations, and failures | `id` (PK), `entity_type`, `entity_id`, `action`, `actor`, `status`, `details` (JSON/text), `created_at`; composite index `ix_audit_logs_entity` |
 
 ---
@@ -291,7 +291,7 @@ pytest tests/ -v -W error
 
 Executed via `pytest tests/ -v -W error` on Python 3.14.10 (`pytest-9.2.0`):
 
-- **Result:** `146 passed in 8.96s` (`0` failed, `0` skipped, `0` warnings)
+- **Result:** `156 passed in 13.66s` (`0` failed, `0` skipped, `0` warnings)
 - **Suites covered:**
   - `tests/unit/` — Domain models (`Customer`, `Account`, `Transaction`, DTOs), `Decimal` money/FX/PBKDF2 security/settings/enums/exceptions, and `ValidationService` input & business rule validators.
   - `tests/integration/` — Repository CRUD/locking/optimistic concurrency, SQLite pragmas & `CHECK`/FK constraints, Alembic schema parity against ORM metadata, all 20 `BankingService` operations, legacy `data.txt`/`archive.txt` migration idempotency, and interactive CLI flows.
@@ -316,21 +316,21 @@ Optional flags: `--seed-accounts 200`, `--database-url <url>`, `--seed 20261201`
 Output captured from `python -m benchmarks.benchmark_10k --transactions 10000`:
 
 ```text
-Executed At (UTC)         : 2026-12-01T13:55:02.965295+00:00
+Executed At (UTC)         : 2026-12-01T21:19:15.565876+00:00
 Total Operations Processed: 10,000
-Successful Operations     : 9,763
-Business-Rule Rejections  : 237
+Successful Operations     : 9,742
+Business-Rule Rejections  : 258
 Unexpected Errors         : 0
-Total Duration (s)        : 67.209 s
-Throughput (tx/sec)       : 148.79 tx/s
-Average Latency (ms)      : 6.718 ms
-P95 Latency (ms)          : 11.447 ms
-Max Latency (ms)          : 78.165 ms
-Indexed History Query Avg : 2.605 ms
-Full Ledger Audit Time    : 488.212 ms
-Database File Size        : 9.27 MB (9,723,904 bytes)
+Total Duration (s)        : 94.259 s
+Throughput (tx/sec)       : 106.09 tx/s
+Average Latency (ms)      : 9.422 ms
+P95 Latency (ms)          : 27.558 ms
+Max Latency (ms)          : 164.734 ms
+Indexed History Query Avg : 2.710 ms
+Full Ledger Audit Time    : 453.338 ms
+Database File Size        : 9.49 MB (9,949,184 bytes)
 Total Accounts in DB      : 387
-Total Ledger Rows         : 12,431
+Total Ledger Rows         : 12,432
 Total Audit Log Rows      : 10,200
 Data Integrity Violations : 0
 ```
@@ -344,8 +344,8 @@ Data Integrity Violations : 0
 | `ACCOUNT_ACTIVATION` | 129 | 129 | 0 |
 | `ACCOUNT_SUSPENSION` | 165 | 165 | 0 |
 | `CASH_DEPOSIT` | 1,778 | 1,778 | 0 |
-| `CASH_WITHDRAWAL` | 1,553 | 1,500 | 53 |
-| `INTERNAL_TRANSFER` | 1,579 | 1,509 | 70 |
+| `CASH_WITHDRAWAL` | 1,553 | 1,485 | 68 |
+| `INTERNAL_TRANSFER` | 1,579 | 1,537 | 42 |
 | `INTERBANK_TRANSFER` | 703 | 680 | 23 |
 | `BALANCE_INQUIRY` | 823 | 823 | 0 |
 | `TRANSACTION_HISTORY` | 587 | 587 | 0 |
@@ -354,8 +354,8 @@ Data Integrity Violations : 0
 | `INTEREST_CALCULATION` | 268 | 268 | 0 |
 | `INTEREST_CREDIT` | 252 | 252 | 0 |
 | `SERVICE_FEE` | 248 | 248 | 0 |
-| `REFUND` | 203 | 156 | 47 |
-| `TRANSACTION_REVERSAL` | 192 | 148 | 44 |
+| `REFUND` | 203 | 152 | 51 |
+| `TRANSACTION_REVERSAL` | 192 | 118 | 74 |
 | `DAILY_LIMIT_VALIDATION` | 134 | 134 | 0 |
 | `MINIMUM_BALANCE_VALIDATION` | 133 | 133 | 0 |
 | `ACCOUNT_UPDATE` | 198 | 198 | 0 |

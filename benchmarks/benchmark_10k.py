@@ -415,10 +415,7 @@ def _execute_operation(
             state.zero_balance_accounts.remove(tgt)
         if tgt not in state.active_accounts:
             state.active_accounts.append(tgt)
-        if rng.random() < 0.35:
-            state.refundable_txns.append((out_txn.transaction_uid, out_txn.amount))
-        else:
-            state.reversible_txns.append(out_txn.transaction_uid)
+        state.reversible_txns.append(out_txn.transaction_uid)
         return
 
     if op_name == "INTERBANK_TRANSFER":

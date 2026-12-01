@@ -26,7 +26,7 @@ def _resolve_database_url() -> str:
     if configured_url:
         return configured_url
     url = get_settings().database_url
-    config.set_main_option("sqlalchemy.url", url)
+    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     return url
 
 

@@ -130,4 +130,14 @@ class CurrencyConverter:
         to_rate = self.rates[target]
         effective_rate = quantize_rate(to_rate / from_rate)
         converted_amount = quantize_money(amount_dec * effective_rate)
+        if converted_amount <= Decimal("0.00"):
+            raise CurrencyConversionError(
+                f"Converted amount from {source} to {target} rounds to zero and cannot be processed.",
+                details={
+                    "amount": str(amount_dec),
+                    "from_currency": source,
+                    "to_currency": target,
+                    "effective_rate": str(effective_rate),
+                },
+            )
         return converted_amount, effective_rate

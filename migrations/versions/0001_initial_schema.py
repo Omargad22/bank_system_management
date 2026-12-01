@@ -180,6 +180,18 @@ def upgrade() -> None:
     )
     op.create_index("ix_transactions_account_id", "transactions", ["account_id"], unique=False)
     op.create_index(
+        "ix_transactions_counterparty_account_id",
+        "transactions",
+        ["counterparty_account_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_transactions_related_transaction_id",
+        "transactions",
+        ["related_transaction_id"],
+        unique=False,
+    )
+    op.create_index(
         "ix_transactions_transaction_type_id",
         "transactions",
         ["transaction_type_id"],
@@ -230,6 +242,8 @@ def downgrade() -> None:
     op.drop_index("ix_transactions_account_created", table_name="transactions")
     op.drop_index("ix_transactions_created_at", table_name="transactions")
     op.drop_index("ix_transactions_transaction_type_id", table_name="transactions")
+    op.drop_index("ix_transactions_related_transaction_id", table_name="transactions")
+    op.drop_index("ix_transactions_counterparty_account_id", table_name="transactions")
     op.drop_index("ix_transactions_account_id", table_name="transactions")
     op.drop_table("transactions")
 

@@ -197,3 +197,7 @@ class TestAccountAndTransactionValidators:
         deposit_txn = _transaction(transaction_type=TransactionTypeCode.CASH_DEPOSIT)
         with pytest.raises(RefundError):
             self.validator.validate_refund(deposit_txn, Decimal("50.00"), Decimal("0.00"))
+
+        internal_out = _transaction(transaction_type=TransactionTypeCode.INTERNAL_TRANSFER_OUT)
+        with pytest.raises(RefundError):
+            self.validator.validate_refund(internal_out, Decimal("50.00"), Decimal("0.00"))

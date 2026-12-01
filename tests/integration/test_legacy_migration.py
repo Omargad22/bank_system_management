@@ -457,3 +457,57 @@ def test_banking_cli_rejects_unauthenticated_pin_overwrite_and_cross_account_ops
     assert service.get_balance(other_acc.account_number).balance == Decimal("1150.00")
     assert service.get_balance(owner_acc.account_number).balance == Decimal("1000.00")
 
+
+def test_legacy_archive_rows_cannot_be_refunded_or_reversed_against_live_balances(
+    db_manager: DatabaseManager,
+    default_settings: Settings,
+) -> None:
+    from app.exceptions.banking import RefundError, TransactionReversalError
+    from scripts.migrate_legacy_data import migrate_legacy_files
+
+    service = BankingService(db_manager, default_settings)
+    migrate_legacy_files(
+        service,
+        db_manager,
+        ROOT_DIR / "data.txt",
+        ROOT_DIR / "archive.txt",
+    )
+
+    before_1000 = service.get_balance("1000").balance
+    before_1300 = service.get_balance("1300").balance
+
+    with db_manager.session() as session:
+        acc_1000 = AccountRepository(session).get_by_account_number("1000")
+        assert acc_1000 is not None
+        txns = TransactionRepository(session).list_for_account(acc_1000.id, limit=100)
+        archive_txns = [
+            t
+            for t in txns
+            if t.idempotency_key and t.idempotency_key.startswith("legacy-archive-row-")
+        ]
+        archive_withdrawal = next(
+            t
+            for t in archive_txns
+            if t.transaction_type_ref.code == TransactionTypeCode.CASH_WITHDRAWAL.value
+        )
+        archive_deposit = next(
+            t
+            for t in archive_txns
+            if t.transaction_type_ref.code == TransactionTypeCode.CASH_DEPOSIT.value
+        )
+        archive_transfer = next(
+            t
+            for t in archive_txns
+            if t.transaction_type_ref.code == TransactionTypeCode.INTERNAL_TRANSFER_OUT.value
+        )
+
+    with pytest.raises(RefundError, match="Legacy archive"):
+        service.process_refund(archive_withdrawal.transaction_uid, amount=Decimal("10.00"))
+
+    for legacy_txn in (archive_deposit, archive_withdrawal, archive_transfer):
+        with pytest.raises(TransactionReversalError, match="Legacy archive"):
+            service.reverse_transaction(legacy_txn.transaction_uid)
+
+    assert service.get_balance("1000").balance == before_1000
+    assert service.get_balance("1300").balance == before_1300
+

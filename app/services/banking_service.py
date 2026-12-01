@@ -57,6 +57,8 @@ from app.validators.validation_service import ValidationService
 from config.settings import Settings, get_settings
 
 _T = TypeVar("_T")
+_LEGACY_ARCHIVE_IDEMPOTENCY_PREFIX = "legacy-archive-row-"
+_AUTO_ACCOUNT_MAX_RETRIES = 5
 
 
 class BankingService:
@@ -274,6 +276,27 @@ class BankingService:
             # Never mask the original banking/DB error if audit persistence also fails.
             pass
 
+    @staticmethod
+    def _is_account_number_collision(exc: IntegrityError) -> bool:
+        err_msg = str(exc).lower()
+        if "idempotency_key" in err_msg:
+            return False
+        return (
+            "uq_bank_accounts_account_number" in err_msg
+            or "bank_accounts.account_number" in err_msg
+            or (
+                "account_number" in err_msg
+                and ("unique" in err_msg or "duplicate" in err_msg)
+            )
+        )
+
+    @staticmethod
+    def _is_legacy_archive_transaction(txn: TransactionModel) -> bool:
+        return bool(
+            txn.idempotency_key
+            and txn.idempotency_key.startswith(_LEGACY_ARCHIVE_IDEMPOTENCY_PREFIX)
+        )
+
     def _run_audited_transaction(
         self,
         *,
@@ -284,37 +307,51 @@ class BankingService:
         entity_type: str = "bank_account",
         failure_details: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
+        max_attempts: int = 1,
+        retry_on_integrity: Callable[[IntegrityError], bool] | None = None,
     ) -> _T:
-        try:
-            with self.db_manager.transaction() as session:
-                return fn(session)
-        except IntegrityError as exc:
-            translated: Exception = exc
-            if idempotency_key is not None:
-                dup_err = self._check_idempotency_integrity_error(exc, idempotency_key)
-                if dup_err is not None:
-                    translated = dup_err
-            self._record_audit_outside_rollback(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                action=action,
-                actor=actor,
-                exc=translated,
-                details=failure_details,
-            )
-            if translated is not exc:
-                raise translated from exc
-            raise
-        except Exception as exc:
-            self._record_audit_outside_rollback(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                action=action,
-                actor=actor,
-                exc=exc,
-                details=failure_details,
-            )
-            raise
+        attempts = max(1, max_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                with self.db_manager.transaction() as session:
+                    return fn(session)
+            except IntegrityError as exc:
+                translated: Exception = exc
+                if idempotency_key is not None:
+                    dup_err = self._check_idempotency_integrity_error(
+                        exc, idempotency_key
+                    )
+                    if dup_err is not None:
+                        translated = dup_err
+                if (
+                    translated is exc
+                    and attempt < attempts
+                    and retry_on_integrity is not None
+                    and retry_on_integrity(exc)
+                ):
+                    continue
+                self._record_audit_outside_rollback(
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    action=action,
+                    actor=actor,
+                    exc=translated,
+                    details=failure_details,
+                )
+                if translated is not exc:
+                    raise translated from exc
+                raise
+            except Exception as exc:
+                self._record_audit_outside_rollback(
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    action=action,
+                    actor=actor,
+                    exc=exc,
+                    details=failure_details,
+                )
+                raise
+        raise RuntimeError("Unreachable transaction retry termination.")
 
     def _run_read_or_event(
         self,
@@ -637,6 +674,10 @@ class BankingService:
             actor="system",
             fn=_op,
             idempotency_key=idem_key,
+            max_attempts=_AUTO_ACCOUNT_MAX_RETRIES if explicit_num is None else 1,
+            retry_on_integrity=(
+                self._is_account_number_collision if explicit_num is None else None
+            ),
         )
 
     def _transition_account_status(
@@ -652,7 +693,6 @@ class BankingService:
     ) -> Account:
         acct_num = self._normalize_account_number(account_number)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        clean_actor = self._normalize_actor(actor)
         clean_actor = self._normalize_actor(actor)
         clean_desc = self._normalize_text_or_default(
             reason, "reason", default_description
@@ -1245,7 +1285,9 @@ class BankingService:
         clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> BalanceInquiryResult:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             domain_acc = Account.from_orm(account_model)
             if record_event:
                 self._record_non_monetary_event(
@@ -1313,7 +1355,9 @@ class BankingService:
                 )
 
         def _op(session: Session) -> list[Transaction]:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             rows = TransactionRepository(session).list_for_account(
                 account_model.id,
                 limit=limit,
@@ -1370,7 +1414,9 @@ class BankingService:
             raise ValidationError("start_date cannot be after end_date.")
 
         def _op(session: Session) -> AccountStatement:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             txn_repo = TransactionRepository(session)
 
             if start_dt is None and end_dt is None:
@@ -1556,7 +1602,9 @@ class BankingService:
         valid_days = self._validate_days(days)
 
         def _op(session: Session) -> InterestCalculationResult:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             principal, annual_rate, interest = self._compute_interest_amount(
                 account_model, valid_days
             )
@@ -1705,6 +1753,11 @@ class BankingService:
             self._ensure_idempotency(txn_repo, idem_key)
 
             discovered_txn = self._require_transaction(txn_repo, uid)
+            if self._is_legacy_archive_transaction(discovered_txn):
+                raise RefundError(
+                    f"Legacy archive transaction {uid} cannot be refunded against live balances.",
+                    details={"transaction_uid": uid},
+                )
             account_num = acc_repo.get_account_number_by_id(discovered_txn.account_id)
             if account_num is None:
                 raise AccountNotFoundError(
@@ -1794,11 +1847,12 @@ class BankingService:
         idem_key: str | None,
     ) -> list[Transaction]:
         discovered_paired = self._resolve_paired_transfer_leg(txn_repo, discovered_txn)
-        discovery_legs = (
-            [discovered_txn, discovered_paired]
-            if discovered_paired is not None
-            else [discovered_txn]
-        )
+        if discovered_paired is None:
+            raise TransactionReversalError(
+                f"Cannot reverse internal transfer {uid} because its paired transfer leg is missing.",
+                details={"transaction_uid": uid},
+            )
+        discovery_legs = [discovered_txn, discovered_paired]
 
         account_numbers: list[str] = []
         for leg in discovery_legs:
@@ -1817,7 +1871,12 @@ class BankingService:
         paired_txn = self._resolve_paired_transfer_leg(
             txn_repo, orig_txn, populate_existing=True
         )
-        legs = [orig_txn, paired_txn] if paired_txn is not None else [orig_txn]
+        if paired_txn is None:
+            raise TransactionReversalError(
+                f"Cannot reverse internal transfer {uid} because its paired transfer leg is missing.",
+                details={"transaction_uid": uid},
+            )
+        legs = [orig_txn, paired_txn]
 
         leg_accounts: dict[int, BankAccountModel] = {}
         for leg in legs:
@@ -1913,6 +1972,11 @@ class BankingService:
             self._ensure_idempotency(txn_repo, idem_key)
 
             discovered_txn = self._require_transaction(txn_repo, uid)
+            if self._is_legacy_archive_transaction(discovered_txn):
+                raise TransactionReversalError(
+                    f"Legacy archive transaction {uid} cannot be reversed against live balances.",
+                    details={"transaction_uid": uid},
+                )
             discovered_type = TransactionTypeCode(discovered_txn.transaction_type_ref.code)
             if discovered_type in (
                 TransactionTypeCode.INTERNAL_TRANSFER_OUT,
@@ -2005,7 +2069,9 @@ class BankingService:
         amount_dec = self.validator.validate_positive_amount(amount)
 
         def _op(session: Session) -> LimitCheckResult:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             daily_used = TransactionRepository(session).get_daily_debit_total(
                 account_model.id
             )
@@ -2059,7 +2125,9 @@ class BankingService:
         amount_dec = self.validator.validate_positive_amount(amount)
 
         def _op(session: Session) -> BalanceCheckResult:
-            account_model = self._require_account(AccountRepository(session), acct_num)
+            account_model = self._require_account(
+                AccountRepository(session), acct_num, for_update=record_event
+            )
             current_balance = quantize_money(account_model.balance)
             min_balance = quantize_money(account_model.minimum_balance)
             overdraft = quantize_money(account_model.overdraft_limit)

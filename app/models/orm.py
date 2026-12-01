@@ -207,6 +207,7 @@ class TransactionModel(Base):
     counterparty_account_id: Mapped[int | None] = mapped_column(
         ForeignKey("bank_accounts.id", ondelete="RESTRICT"),
         nullable=True,
+        index=True,
     )
     external_account_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
     transaction_type_id: Mapped[int] = mapped_column(
@@ -235,6 +236,7 @@ class TransactionModel(Base):
     related_transaction_id: Mapped[int | None] = mapped_column(
         ForeignKey("transactions.id", ondelete="RESTRICT"),
         nullable=True,
+        index=True,
     )
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

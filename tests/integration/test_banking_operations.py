@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from app.core.enums import (
     AccountStatusCode,
@@ -17,10 +18,14 @@ from app.database.manager import DatabaseManager
 from app.exceptions.banking import (
     AccountStatusError,
     AuthenticationError,
+    CurrencyConversionError,
+    DuplicateTransactionError,
     InsufficientFundsError,
     RefundError,
+    TransactionReversalError,
     ValidationError,
 )
+from app.repositories.account_repository import AccountRepository
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.transaction_repository import TransactionRepository
 from app.services.banking_service import BankingService
@@ -573,6 +578,147 @@ class TestInquiriesStatementsConversionInterestAndChecks:
         with db_manager_session_helper(service) as session:
             audits = AuditRepository(session).list_for_entity("bank_account", acct.account_number)
             assert any(a.status == "FAILED" for a in audits)
+
+    def test_refund_rejects_internal_transfer_out(self, service: BankingService) -> None:
+        _, src = service.create_account("Sender", AccountType.SAVINGS, Decimal("1000.00"))
+        _, tgt = service.create_account("Receiver", AccountType.SAVINGS, Decimal("500.00"))
+        out_txn, _ = service.transfer(src.account_number, tgt.account_number, Decimal("250.00"))
+
+        with pytest.raises(RefundError, match="not eligible for refund"):
+            service.process_refund(out_txn.transaction_uid, amount=Decimal("100.00"))
+
+        assert service.get_balance(src.account_number).balance == Decimal("750.00")
+        assert service.get_balance(tgt.account_number).balance == Decimal("750.00")
+
+        # Internal transfers must still unwind cleanly via reverse_transaction
+        revs = service.reverse_transaction(out_txn.transaction_uid, reason="Unwind via reversal")
+        assert len(revs) == 2
+        assert service.get_balance(src.account_number).balance == Decimal("1000.00")
+        assert service.get_balance(tgt.account_number).balance == Decimal("500.00")
+
+    def test_tiny_cross_currency_transfer_quantizing_to_zero_raises_without_debit(
+        self, service: BankingService
+    ) -> None:
+        _, egp_acc = service.create_account(
+            "Tiny EGP", AccountType.SAVINGS, Decimal("100.00"), currency="EGP"
+        )
+        _, usd_acc = service.create_account(
+            "Tiny USD", AccountType.CURRENT, Decimal("50.00"), currency="USD"
+        )
+
+        with pytest.raises(CurrencyConversionError, match="rounds to zero"):
+            service.transfer(egp_acc.account_number, usd_acc.account_number, Decimal("0.10"))
+
+        assert service.get_balance(egp_acc.account_number).balance == Decimal("100.00")
+        assert service.get_balance(usd_acc.account_number).balance == Decimal("50.00")
+
+    def test_create_account_retries_auto_number_collision_without_masking_idempotency(
+        self,
+        service: BankingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        orig_create = AccountRepository.create
+        calls = 0
+
+        def flaky_create(repo_self: AccountRepository, **kwargs: object):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise IntegrityError(
+                    "INSERT INTO bank_accounts ...",
+                    {},
+                    Exception("duplicate key value violates unique constraint uq_bank_accounts_account_number"),
+                )
+            return orig_create(repo_self, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(AccountRepository, "create", flaky_create)
+        _, created = service.create_account(
+            full_name="Retry Winner",
+            account_type=AccountType.SAVINGS,
+            initial_deposit=Decimal("250.00"),
+            idempotency_key="retry-idem-1",
+        )
+        assert calls == 2
+        assert created.account_number == "100001"
+        assert service.get_balance(created.account_number).balance == Decimal("250.00")
+
+        # Idempotency IntegrityError must NEVER be retried or masked as an account_number collision
+        idem_calls = 0
+
+        def idem_collision(repo_self: AccountRepository, **kwargs: object):
+            nonlocal idem_calls
+            idem_calls += 1
+            raise IntegrityError(
+                "INSERT INTO transactions ...",
+                {},
+                Exception("UNIQUE constraint failed: transactions.idempotency_key"),
+            )
+
+        monkeypatch.setattr(AccountRepository, "create", orig_create)
+        monkeypatch.setattr(TransactionRepository, "create", idem_collision)
+        with pytest.raises(DuplicateTransactionError):
+            service.create_account(
+                full_name="Idem Collision",
+                account_type=AccountType.SAVINGS,
+                idempotency_key="retry-idem-2",
+            )
+        assert idem_calls == 1
+
+    def test_reverse_internal_transfer_rejects_missing_paired_leg(
+        self, service: BankingService
+    ) -> None:
+        _, src = service.create_account("Solo Src", AccountType.SAVINGS, Decimal("500.00"))
+        with service.db_manager.transaction() as session:
+            src_model = AccountRepository(session).get_by_account_number(src.account_number)
+            assert src_model is not None
+            orphan_out = TransactionRepository(session).create(
+                account_id=src_model.id,
+                transaction_type=TransactionTypeCode.INTERNAL_TRANSFER_OUT,
+                amount=Decimal("100.00"),
+                currency="EGP",
+                balance_before=Decimal("500.00"),
+                balance_after=Decimal("400.00"),
+                description="Corrupted unpaired transfer out",
+            )
+            orphan_uid = orphan_out.transaction_uid
+
+        with pytest.raises(TransactionReversalError, match="paired transfer leg is missing"):
+            service.reverse_transaction(orphan_uid)
+        assert service.get_balance(src.account_number).balance == Decimal("500.00")
+
+    def test_non_monetary_record_event_acquires_for_update_lock(
+        self,
+        service: BankingService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, acct = service.create_account(
+            "Lock Check", AccountType.SAVINGS, Decimal("1000.00")
+        )
+        recorded_for_update: list[bool] = []
+        orig_require = service._require_account
+
+        def spy_require(acc_repo: AccountRepository, account_number: str, *, for_update: bool = False):
+            recorded_for_update.append(for_update)
+            return orig_require(acc_repo, account_number, for_update=for_update)
+
+        monkeypatch.setattr(service, "_require_account", spy_require)
+
+        service.get_balance(acct.account_number, record_event=True)
+        service.get_transaction_history(acct.account_number, record_event=True)
+        service.generate_statement(acct.account_number, record_event=True)
+        service.calculate_interest(acct.account_number, days=30, record_event=True)
+        service.validate_daily_limit(acct.account_number, Decimal("100.00"), record_event=True)
+        service.validate_minimum_balance(acct.account_number, Decimal("100.00"), record_event=True)
+        assert recorded_for_update == [True, True, True, True, True, True]
+
+        recorded_for_update.clear()
+        service.get_balance(acct.account_number, record_event=False)
+        service.get_transaction_history(acct.account_number, record_event=False)
+        service.generate_statement(acct.account_number, record_event=False)
+        service.calculate_interest(acct.account_number, days=30, record_event=False)
+        service.validate_daily_limit(acct.account_number, Decimal("100.00"), record_event=False)
+        service.validate_minimum_balance(acct.account_number, Decimal("100.00"), record_event=False)
+        assert recorded_for_update == [False, False, False, False, False, False]
 
 
 def db_manager_session_helper(service: BankingService):
