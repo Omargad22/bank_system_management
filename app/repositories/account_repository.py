@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select, update
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.core.enums import AccountStatusCode, AccountType
-from app.core.money import quantize_money
+from app.core.money import quantize_interest_rate, quantize_money
 from app.exceptions.banking import ConcurrencyError, DatabaseOperationError, ValidationError
 from app.models.orm import AccountStatusModel, BankAccountModel
 from app.repositories.base import BaseRepository, utc_now
 
-_INTEREST_RATE_QUANT = Decimal("0.0001")
 _DEFAULT_ACCOUNT_NUMBER_FLOOR = 100000
 
 
@@ -73,9 +72,7 @@ class AccountRepository(BaseRepository):
             minimum_balance=quantize_money(minimum_balance),
             daily_limit=quantize_money(daily_limit),
             overdraft_limit=quantize_money(overdraft_limit),
-            interest_rate=Decimal(str(interest_rate)).quantize(
-                _INTEREST_RATE_QUANT, rounding=ROUND_HALF_UP
-            ),
+            interest_rate=quantize_interest_rate(interest_rate),
             status_id=status_row.id,
             pin_hash=pin_hash,
             version=1,
@@ -118,13 +115,13 @@ class AccountRepository(BaseRepository):
         stmt = (
             select(BankAccountModel)
             .options(
-                joinedload(BankAccountModel.status_ref),
-                joinedload(BankAccountModel.customer),
+                selectinload(BankAccountModel.status_ref),
+                selectinload(BankAccountModel.customer),
             )
             .where(BankAccountModel.account_number == account_number.strip())
         )
         if not self.is_sqlite:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(of=BankAccountModel)
         return self.session.scalar(stmt)
 
     def get_many_for_update_ordered(
@@ -138,14 +135,14 @@ class AccountRepository(BaseRepository):
         stmt = (
             select(BankAccountModel)
             .options(
-                joinedload(BankAccountModel.status_ref),
-                joinedload(BankAccountModel.customer),
+                selectinload(BankAccountModel.status_ref),
+                selectinload(BankAccountModel.customer),
             )
             .where(BankAccountModel.account_number.in_(ordered_numbers))
             .order_by(BankAccountModel.account_number.asc())
         )
         if not self.is_sqlite:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update(of=BankAccountModel)
         return list(self.session.scalars(stmt).all())
 
     def update_balance_optimistic(
@@ -230,11 +227,7 @@ class AccountRepository(BaseRepository):
             if key in {"daily_limit", "minimum_balance", "overdraft_limit"}:
                 setattr(account_model, key, quantize_money(value))
             elif key == "interest_rate":
-                setattr(
-                    account_model,
-                    key,
-                    Decimal(str(value)).quantize(_INTEREST_RATE_QUANT, rounding=ROUND_HALF_UP),
-                )
+                setattr(account_model, key, quantize_interest_rate(value))
             elif key == "account_type":
                 acct_type = (
                     value.value

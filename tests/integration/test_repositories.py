@@ -2,13 +2,15 @@
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
 
 from app.core.enums import AccountStatusCode, AccountType, AuditAction, TransactionStatus, TransactionTypeCode
 from app.database.manager import DatabaseManager
-from app.exceptions.banking import ConcurrencyError
+from app.exceptions.banking import ConcurrencyError, ValidationError
 from app.repositories.account_repository import AccountRepository
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.customer_repository import CustomerRepository
@@ -232,3 +234,75 @@ def test_audit_repository_logs_and_retrieves_entries(db_manager: DatabaseManager
         assert len(entries) == 2
         assert entries[0].action == AuditAction.TRANSACTION.value
         assert entries[1].action == AuditAction.CREATE.value
+
+
+def test_account_for_update_queries_compile_safely_for_postgresql() -> None:
+    pg_dialect = postgresql.dialect()
+    compiled_statements: list[str] = []
+
+    mock_session = MagicMock()
+    mock_session.get_bind.return_value = MagicMock(dialect=pg_dialect)
+
+    def _capture_scalar(stmt):
+        compiled_statements.append(str(stmt.compile(dialect=pg_dialect)))
+        return None
+
+    def _capture_scalars(stmt):
+        compiled_statements.append(str(stmt.compile(dialect=pg_dialect)))
+        result = MagicMock()
+        result.all.return_value = []
+        return result
+
+    mock_session.scalar.side_effect = _capture_scalar
+    mock_session.scalars.side_effect = _capture_scalars
+
+    repo = AccountRepository(mock_session)
+    assert repo.is_sqlite is False
+
+    repo.get_for_update("100001")
+    repo.get_many_for_update_ordered(["100002", "100001"])
+
+    assert len(compiled_statements) == 2
+    for sql in compiled_statements:
+        assert "FOR UPDATE OF bank_accounts" in sql
+        assert "LEFT OUTER JOIN" not in sql
+
+
+def test_account_repository_rejects_invalid_interest_rates_with_validation_error(
+    db_manager: DatabaseManager,
+) -> None:
+    with db_manager.transaction() as session:
+        cust_repo = CustomerRepository(session)
+        acc_repo = AccountRepository(session)
+        customer = cust_repo.create(full_name="Rate Tester")
+
+        for bad_rate in (None, "abc", float("nan"), True):
+            with pytest.raises(ValidationError):
+                acc_repo.create(
+                    account_number="100777",
+                    customer_id=customer.id,
+                    account_type=AccountType.SAVINGS,
+                    currency="EGP",
+                    balance=Decimal("0.00"),
+                    minimum_balance=Decimal("0.00"),
+                    daily_limit=Decimal("50000.00"),
+                    overdraft_limit=Decimal("0.00"),
+                    interest_rate=bad_rate,  # type: ignore[arg-type]
+                    status_code=AccountStatusCode.ACTIVE,
+                )
+
+        account = acc_repo.create(
+            account_number="100778",
+            customer_id=customer.id,
+            account_type=AccountType.SAVINGS,
+            currency="EGP",
+            balance=Decimal("0.00"),
+            minimum_balance=Decimal("0.00"),
+            daily_limit=Decimal("50000.00"),
+            overdraft_limit=Decimal("0.00"),
+            interest_rate=Decimal("0.0850"),
+            status_code=AccountStatusCode.ACTIVE,
+        )
+        for bad_rate in ("not-a-rate", float("inf"), False):
+            with pytest.raises(ValidationError):
+                acc_repo.update_fields(account, interest_rate=bad_rate)

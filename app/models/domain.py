@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 from app.core.enums import (
     AccountStatusCode,
@@ -13,35 +13,16 @@ from app.core.enums import (
     TransactionStatus,
     TransactionTypeCode,
 )
-from app.core.money import quantize_money, quantize_rate, to_decimal
+from app.core.money import (
+    quantize_interest_rate,
+    quantize_money,
+    quantize_rate,
+    to_decimal,
+)
 from app.exceptions.banking import ValidationError
-from app.models.orm import BankAccountModel, CustomerModel, TransactionModel
 
-_INTEREST_RATE_QUANT = Decimal("0.0001")
-
-
-def _quantize_interest_rate(value: Any) -> Decimal:
-    """Normalize an annual interest rate to 4 decimal places."""
-    if value is None or isinstance(value, bool):
-        raise ValidationError(f"Invalid interest rate: {value!r}")
-    if isinstance(value, Decimal):
-        dec = value
-    elif isinstance(value, (int, float)):
-        dec = Decimal(str(value))
-    elif isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            raise ValidationError("Interest rate cannot be blank.")
-        try:
-            dec = Decimal(stripped)
-        except InvalidOperation as exc:
-            raise ValidationError(f"Invalid interest rate: {value!r}") from exc
-    else:
-        raise ValidationError(f"Unsupported interest rate type: {type(value).__name__}")
-
-    if not dec.is_finite():
-        raise ValidationError(f"Non-finite interest rate is not allowed: {value!r}")
-    return dec.quantize(_INTEREST_RATE_QUANT, rounding=ROUND_HALF_UP)
+if TYPE_CHECKING:
+    from app.models.orm import BankAccountModel, CustomerModel, TransactionModel
 
 
 @dataclass(slots=True)
@@ -99,7 +80,7 @@ class Account:
         self.minimum_balance = quantize_money(self.minimum_balance)
         self.daily_limit = quantize_money(self.daily_limit)
         self.overdraft_limit = quantize_money(self.overdraft_limit)
-        self.interest_rate = _quantize_interest_rate(self.interest_rate)
+        self.interest_rate = quantize_interest_rate(self.interest_rate)
         self.status = AccountStatusCode(str(self.status).strip().upper())
 
     @property
@@ -150,7 +131,7 @@ class Account:
             minimum_balance=quantize_money(model.minimum_balance),
             daily_limit=quantize_money(model.daily_limit),
             overdraft_limit=quantize_money(model.overdraft_limit),
-            interest_rate=_quantize_interest_rate(model.interest_rate),
+            interest_rate=quantize_interest_rate(model.interest_rate),
             status=AccountStatusCode(str(resolved_status)),
             version=model.version,
             opened_at=model.opened_at,

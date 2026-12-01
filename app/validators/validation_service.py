@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.core.enums import (
     AccountStatusCode,
@@ -23,7 +23,9 @@ from app.exceptions.banking import (
     ValidationError,
 )
 from app.models.domain import Account, Transaction
-from app.models.orm import BankAccountModel, TransactionModel
+
+if TYPE_CHECKING:
+    from app.models.orm import BankAccountModel, TransactionModel
 
 _DEFAULT_SUPPORTED_CURRENCIES: frozenset[str] = frozenset(
     {"USD", "EGP", "EUR", "GBP", "SAR"}

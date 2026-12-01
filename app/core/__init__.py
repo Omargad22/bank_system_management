@@ -6,9 +6,11 @@ from app.core.enums import (
     TransactionTypeCode,
 )
 from app.core.money import (
+    INTEREST_RATE_QUANT,
     MONEY_QUANT,
     RATE_QUANT,
     CurrencyConverter,
+    quantize_interest_rate,
     quantize_money,
     quantize_rate,
     to_decimal,
@@ -26,9 +28,11 @@ __all__ = [
     "TransactionTypeCode",
     "TransactionStatus",
     "AuditAction",
+    "INTEREST_RATE_QUANT",
     "MONEY_QUANT",
     "RATE_QUANT",
     "to_decimal",
+    "quantize_interest_rate",
     "quantize_money",
     "quantize_rate",
     "CurrencyConverter",

@@ -8,6 +8,7 @@ from app.exceptions.banking import CurrencyConversionError, ValidationError
 
 MONEY_QUANT = Decimal("0.01")
 RATE_QUANT = Decimal("0.000001")
+INTEREST_RATE_QUANT = Decimal("0.0001")
 
 
 def _parse_decimal(value: Any) -> Decimal:
@@ -55,6 +56,15 @@ def quantize_rate(rate: Any) -> Decimal:
         return dec.quantize(RATE_QUANT, rounding=ROUND_HALF_UP)
     except InvalidOperation as exc:
         raise ValidationError(f"Exchange rate out of representable range: {rate!r}") from exc
+
+
+def quantize_interest_rate(rate: Any) -> Decimal:
+    """Quantize an annual interest rate to 4 decimal places using ROUND_HALF_UP."""
+    dec = _parse_decimal(rate)
+    try:
+        return dec.quantize(INTEREST_RATE_QUANT, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValidationError(f"Interest rate out of representable range: {rate!r}") from exc
 
 
 def to_decimal(value: Any) -> Decimal:

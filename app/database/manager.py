@@ -18,7 +18,6 @@ from sqlalchemy.pool import StaticPool
 from app.core.enums import AccountStatusCode, TransactionTypeCode
 from app.database.base import Base
 from app.exceptions.banking import DatabaseOperationError
-from app.models.orm import AccountStatusModel, TransactionTypeModel
 
 _ACCOUNT_STATUS_DESCRIPTIONS: dict[AccountStatusCode, str] = {
     AccountStatusCode.PENDING: "Account created and awaiting activation",
@@ -123,6 +122,8 @@ class DatabaseManager:
 
     def seed_reference_data(self) -> None:
         """Idempotently populate account_statuses and transaction_types lookup tables."""
+        from app.models.orm import AccountStatusModel, TransactionTypeModel
+
         with self.transaction() as session:
             existing_statuses = set(session.scalars(select(AccountStatusModel.code)).all())
             for status_code in AccountStatusCode:

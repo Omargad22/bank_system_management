@@ -2,10 +2,13 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import subprocess
+import sys
 
 import pytest
 
 from app.core.enums import AccountStatusCode, AccountType, TransactionStatus, TransactionTypeCode
+from app.exceptions.banking import ValidationError
 from app.models.domain import (
     Account,
     AccountStatement,
@@ -269,3 +272,21 @@ class TestTransactionDomainModelAndDTOs:
         assert limit_res.within_limit is True
         assert min_bal_res.meets_minimum_balance is True
         assert conv_res.converted_amount == Decimal("4950.00")
+
+    def test_account_rejects_invalid_interest_rate_with_validation_error(self) -> None:
+        for bad_rate in (None, "bad", float("nan"), True):
+            with pytest.raises(ValidationError):
+                _make_account(interest_rate=bad_rate)
+
+    def test_fresh_process_import_order_has_no_circular_import(self) -> None:
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "from app.models.orm import BankAccountModel; "
+                "from app.models import Account; "
+                "from app.validators.validation_service import ValidationService"
+            ),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
