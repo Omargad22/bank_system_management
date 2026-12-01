@@ -373,6 +373,18 @@ class TestInquiriesStatementsConversionInterestAndChecks:
         assert empty_stmt.opening_balance == Decimal("1325.00")
         assert empty_stmt.closing_balance == Decimal("1325.00")
 
+        # Past end_date before any account activity with start_date=None must return 0.00
+        past_end = datetime.now(timezone.utc) - timedelta(days=2)
+        past_stmt = service.generate_statement(
+            acct.account_number,
+            start_date=None,
+            end_date=past_end,
+            record_event=False,
+        )
+        assert past_stmt.transaction_count == 0
+        assert past_stmt.opening_balance == Decimal("0.00")
+        assert past_stmt.closing_balance == Decimal("0.00")
+
     def test_convert_currency_quote_and_account_event(
         self, service: BankingService
     ) -> None:

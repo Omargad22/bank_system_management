@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import joinedload
 
 from app.core.enums import TransactionStatus, TransactionTypeCode
 from app.core.money import quantize_money, quantize_rate
 from app.core.security import generate_reference, generate_uid
-from app.exceptions.banking import DatabaseOperationError
+from app.exceptions.banking import DatabaseOperationError, TransactionReversalError
 from app.models.orm import TransactionModel, TransactionTypeModel
 from app.repositories.base import BaseRepository, utc_now
 
@@ -119,22 +119,30 @@ class TransactionRepository(BaseRepository):
         self.session.refresh(txn)
         return txn
 
-    def get_by_id(self, transaction_id: int) -> TransactionModel | None:
+    def get_by_id(
+        self, transaction_id: int, *, populate_existing: bool = False
+    ) -> TransactionModel | None:
         """Fetch a transaction by primary key ID."""
         stmt = (
             select(TransactionModel)
             .options(joinedload(TransactionModel.transaction_type_ref))
             .where(TransactionModel.id == transaction_id)
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
-    def get_by_uid(self, transaction_uid: str) -> TransactionModel | None:
+    def get_by_uid(
+        self, transaction_uid: str, *, populate_existing: bool = False
+    ) -> TransactionModel | None:
         """Fetch a transaction by its globally unique transaction_uid."""
         stmt = (
             select(TransactionModel)
             .options(joinedload(TransactionModel.transaction_type_ref))
             .where(TransactionModel.transaction_uid == transaction_uid.strip())
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         return self.session.scalar(stmt)
 
     def get_by_idempotency_key(self, idempotency_key: str) -> TransactionModel | None:
@@ -197,7 +205,9 @@ class TransactionRepository(BaseRepository):
         stmt = stmt.offset(max(0, offset)).limit(max(1, limit))
         return list(self.session.scalars(stmt).all())
 
-    def list_related_transactions(self, transaction_id: int) -> list[TransactionModel]:
+    def list_related_transactions(
+        self, transaction_id: int, *, populate_existing: bool = False
+    ) -> list[TransactionModel]:
         """Fetch transactions whose related_transaction_id references `transaction_id`."""
         stmt = (
             select(TransactionModel)
@@ -205,6 +215,8 @@ class TransactionRepository(BaseRepository):
             .where(TransactionModel.related_transaction_id == transaction_id)
             .order_by(TransactionModel.id.asc())
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         return list(self.session.scalars(stmt).all())
 
     def get_daily_debit_total(
@@ -254,8 +266,22 @@ class TransactionRepository(BaseRepository):
         return quantize_money(total if total is not None else Decimal("0.00"))
 
     def mark_reversed(self, txn_model: TransactionModel) -> TransactionModel:
-        """Mark a transaction record as REVERSED and flush changes."""
-        txn_model.status = TransactionStatus.REVERSED.value
-        self.session.flush()
+        """Atomically mark a COMPLETED transaction record as REVERSED."""
+        stmt = (
+            update(TransactionModel)
+            .where(
+                TransactionModel.id == txn_model.id,
+                TransactionModel.status == TransactionStatus.COMPLETED.value,
+            )
+            .values(status=TransactionStatus.REVERSED.value)
+            .execution_options(synchronize_session=False)
+        )
+        result = self.session.execute(stmt)
+        if result.rowcount != 1:
+            raise TransactionReversalError(
+                f"Transaction {txn_model.transaction_uid} is not in COMPLETED status and cannot be reversed.",
+                details={"transaction_uid": txn_model.transaction_uid},
+            )
+        self.session.expire(txn_model)
         self.session.refresh(txn_model)
         return txn_model

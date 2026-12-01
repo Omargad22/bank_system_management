@@ -110,6 +110,13 @@ class AccountRepository(BaseRepository):
         )
         return self.session.scalar(stmt)
 
+    def get_account_number_by_id(self, account_id: int) -> str | None:
+        """Fetch only the account_number for `account_id` without caching an ORM entity."""
+        stmt = select(BankAccountModel.account_number).where(
+            BankAccountModel.id == account_id
+        )
+        return self.session.scalar(stmt)
+
     def get_for_update(self, account_number: str) -> BankAccountModel | None:
         """Fetch an account with a row-level lock when supported by the backend."""
         stmt = (
@@ -118,6 +125,7 @@ class AccountRepository(BaseRepository):
                 selectinload(BankAccountModel.status_ref),
                 selectinload(BankAccountModel.customer),
             )
+            .execution_options(populate_existing=True)
             .where(BankAccountModel.account_number == account_number.strip())
         )
         if not self.is_sqlite:
@@ -138,6 +146,7 @@ class AccountRepository(BaseRepository):
                 selectinload(BankAccountModel.status_ref),
                 selectinload(BankAccountModel.customer),
             )
+            .execution_options(populate_existing=True)
             .where(BankAccountModel.account_number.in_(ordered_numbers))
             .order_by(BankAccountModel.account_number.asc())
         )

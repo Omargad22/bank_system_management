@@ -5,6 +5,8 @@ from decimal import Decimal
 import threading
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.core.enums import AccountStatusCode, AccountType
 from app.database.manager import DatabaseManager
@@ -206,6 +208,61 @@ class TestBoundaryAndInputErrors:
             service.process_refund("nonexistent-uid-123")
         with pytest.raises(TransactionNotFoundError):
             service.reverse_transaction("nonexistent-uid-123")
+
+    def test_text_parameter_type_and_length_validation(
+        self, service: BankingService
+    ) -> None:
+        _, a1 = service.create_account("Text Tester", AccountType.SAVINGS, Decimal("1000.00"))
+        _, a2 = service.create_account("Text Peer", AccountType.SAVINGS, Decimal("500.00"))
+        fee_txn = service.deduct_service_fee(a1.account_number, Decimal("20.00"))
+
+        # Non-string / oversized description & reason
+        for bad_text in (123, None, "x" * 501):
+            with pytest.raises(ValidationError):
+                service.deposit(a1.account_number, Decimal("10.00"), description=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.withdraw(a1.account_number, Decimal("10.00"), description=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.transfer(a1.account_number, a2.account_number, Decimal("10.00"), description=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.interbank_transfer(a1.account_number, "CIB", "EXT-1", Decimal("10.00"), description=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.deduct_service_fee(a1.account_number, Decimal("5.00"), reason=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.process_refund(fee_txn.transaction_uid, Decimal("5.00"), reason=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.reverse_transaction(fee_txn.transaction_uid, reason=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.suspend_account(a1.account_number, reason=bad_text)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.close_account(a1.account_number, reason=bad_text)  # type: ignore[arg-type]
+
+        # Non-string / blank / oversized actor
+        for bad_actor in (123, None, "", "   ", "a" * 129):
+            with pytest.raises(ValidationError):
+                service.deposit(a1.account_number, Decimal("10.00"), actor=bad_actor)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.get_balance(a1.account_number, actor=bad_actor)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.activate_account(a1.account_number, actor=bad_actor)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                service.update_account_info(a1.account_number, full_name="Valid Name", actor=bad_actor)  # type: ignore[arg-type]
+
+        # Oversized transaction_uid (> 36 chars)
+        with pytest.raises(ValidationError):
+            service.process_refund("u" * 37, Decimal("5.00"))
+        with pytest.raises(ValidationError):
+            service.reverse_transaction("u" * 37)
+
+        # Max valid lengths succeed cleanly
+        max_actor = "a" * 128
+        max_text = "m" * 500
+        dep = service.deposit(a1.account_number, Decimal("25.00"), description=max_text, actor=max_actor)
+        assert dep.description == max_text
+        refund = service.process_refund(fee_txn.transaction_uid, Decimal("5.00"), reason=max_text, actor=max_actor)
+        assert len(refund.description or "") <= 500
+        revs = service.reverse_transaction(dep.transaction_uid, reason=max_text, actor=max_actor)
+        assert len(revs[0].description or "") <= 500
 
 
 class TestIdempotencyRollbackAndReversalEdgeCases:
@@ -457,3 +514,167 @@ class TestConcurrencySafety:
         assert outcomes.count("OK") == 1
         assert outcomes.count("DUP") == 7
         assert service.get_balance(acct.account_number).balance == Decimal("1250.00")
+
+    def test_idempotency_integrity_error_maps_to_duplicate_transaction_error(
+        self, service: BankingService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, acct = service.create_account("PG Race", AccountType.SAVINGS, Decimal("1000.00"))
+        service.deposit(acct.account_number, Decimal("100.00"), idempotency_key="pg-race-key")
+
+        # Bypass pre-check to simulate concurrent PostgreSQL commit before INSERT
+        monkeypatch.setattr(BankingService, "_ensure_idempotency", lambda self, repo, key: None)
+        with pytest.raises(DuplicateTransactionError):
+            service.deposit(acct.account_number, Decimal("100.00"), idempotency_key="pg-race-key")
+        monkeypatch.undo()
+        assert service.get_balance(acct.account_number).balance == Decimal("1100.00")
+
+        # Unrelated IntegrityError must not be misclassified as DuplicateTransactionError
+        original_create = TransactionRepository.create
+
+        def _raise_check_integrity(*args, **kwargs):
+            raise IntegrityError("INSERT", {}, Exception("CHECK constraint failed: amount >= 0"))
+
+        monkeypatch.setattr(TransactionRepository, "create", _raise_check_integrity)
+        with pytest.raises(IntegrityError):
+            service.deposit(acct.account_number, Decimal("50.00"), idempotency_key="unrelated-key")
+        monkeypatch.setattr(TransactionRepository, "create", original_create)
+
+    def test_mark_reversed_and_concurrent_reversals_and_refunds_prevent_double_execution(
+        self, service: BankingService
+    ) -> None:
+        _, a1 = service.create_account("Race Rev One", AccountType.SAVINGS, Decimal("1000.00"))
+        _, a2 = service.create_account("Race Rev Two", AccountType.SAVINGS, Decimal("1000.00"))
+
+        # 1) Direct conditional UPDATE check on TransactionRepository.mark_reversed against stale ORM instance
+        dep_stale = service.deposit(a1.account_number, Decimal("50.00"))
+        with service.db_manager.transaction() as session:
+            txn_repo = TransactionRepository(session)
+            txn_model = txn_repo.get_by_uid(dep_stale.transaction_uid)
+            assert txn_model is not None
+            session.execute(
+                text("UPDATE transactions SET status = 'REVERSED' WHERE id = :id"),
+                {"id": txn_model.id},
+            )
+            with pytest.raises(TransactionReversalError):
+                txn_repo.mark_reversed(txn_model)
+
+        # 2) Concurrent dual-leg transfer reversals: only 1 succeeds
+        out_t, _ = service.transfer(a1.account_number, a2.account_number, Decimal("300.00"))
+        rev_barrier = threading.Barrier(8)
+        rev_outcomes: list[str] = []
+        lock = threading.Lock()
+
+        def _rev_worker() -> None:
+            rev_barrier.wait(timeout=5)
+            try:
+                service.reverse_transaction(out_t.transaction_uid)
+                outcome = "OK"
+            except TransactionReversalError:
+                outcome = "REJECTED"
+            with lock:
+                rev_outcomes.append(outcome)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for fut in [pool.submit(_rev_worker) for _ in range(8)]:
+                fut.result()
+
+        assert rev_outcomes.count("OK") == 1
+        assert rev_outcomes.count("REJECTED") == 7
+        assert service.get_balance(a1.account_number).balance == Decimal("1050.00")
+        assert service.get_balance(a2.account_number).balance == Decimal("1000.00")
+
+        # 3) Concurrent partial refunds exceeding total: only 1 succeeds
+        fee_txn = service.deduct_service_fee(a1.account_number, Decimal("100.00"))
+        ref_barrier = threading.Barrier(8)
+        ref_outcomes: list[str] = []
+
+        def _ref_worker() -> None:
+            ref_barrier.wait(timeout=5)
+            try:
+                service.process_refund(fee_txn.transaction_uid, Decimal("60.00"))
+                outcome = "OK"
+            except Exception:
+                outcome = "REJECTED"
+            with lock:
+                ref_outcomes.append(outcome)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for fut in [pool.submit(_ref_worker) for _ in range(8)]:
+                fut.result()
+
+        assert ref_outcomes.count("OK") == 1
+        assert ref_outcomes.count("REJECTED") == 7
+        assert service.get_balance(a1.account_number).balance == Decimal("1010.00")
+
+    def test_post_lock_refetch_sees_updates_committed_after_prelock_discovery(
+        self, service: BankingService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, acct = service.create_account("TOCTOU Guard", AccountType.SAVINGS, Decimal("1000.00"))
+        fee_txn = service.deduct_service_fee(acct.account_number, Decimal("100.00"))
+
+        # Simulate another writer committing a 60.00 refund AFTER discovery read but BEFORE account lock
+        original_get_for_update = AccountRepository.get_for_update
+        injected = False
+
+        def _inject_concurrent_refund_before_lock(self_repo, account_number: str):
+            nonlocal injected
+            if not injected and account_number == acct.account_number:
+                injected = True
+                orig_row = self_repo.session.execute(
+                    text("SELECT id FROM transactions WHERE transaction_uid = :uid"),
+                    {"uid": fee_txn.transaction_uid},
+                ).mappings().one()
+                refund_type_id = self_repo.session.execute(
+                    text("SELECT id FROM transaction_types WHERE code = 'REFUND'")
+                ).scalar_one()
+                self_repo.session.execute(
+                    text(
+                        "INSERT INTO transactions "
+                        "(transaction_uid, reference_code, account_id, transaction_type_id, amount, currency, "
+                        "balance_before, balance_after, status, related_transaction_id, created_at) "
+                        "VALUES ('concurrent-ref-uid', 'REF-CONC-1', :acct_id, :type_id, 60.00, 'EGP', "
+                        "900.00, 960.00, 'COMPLETED', :orig_id, CURRENT_TIMESTAMP)"
+                    ),
+                    {"acct_id": acct.id, "type_id": refund_type_id, "orig_id": orig_row["id"]},
+                )
+                self_repo.session.execute(
+                    text("UPDATE bank_accounts SET balance = 960.00, version = version + 1 WHERE id = :id"),
+                    {"id": acct.id},
+                )
+            return original_get_for_update(self_repo, account_number)
+
+        monkeypatch.setattr(AccountRepository, "get_for_update", _inject_concurrent_refund_before_lock)
+        # Attempting another 60.00 refund must observe the newly committed 60.00 refund and fail (60 + 60 > 100)
+        with pytest.raises(Exception) as exc_info:
+            service.process_refund(fee_txn.transaction_uid, Decimal("60.00"))
+        assert exc_info.type.__name__ == "RefundError"
+        monkeypatch.undo()
+
+        # Simulate another writer reversing a deposit AFTER discovery read but BEFORE account lock
+        dep_txn = service.deposit(acct.account_number, Decimal("200.00"))
+        injected_rev = False
+
+        def _inject_concurrent_reversal_before_lock(self_repo, account_number: str):
+            nonlocal injected_rev
+            if not injected_rev and account_number == acct.account_number:
+                injected_rev = True
+                self_repo.session.execute(
+                    text("UPDATE transactions SET status = 'REVERSED' WHERE transaction_uid = :uid"),
+                    {"uid": dep_txn.transaction_uid},
+                )
+            return original_get_for_update(self_repo, account_number)
+
+        balance_updated = False
+        orig_update_bal = AccountRepository.update_balance_optimistic
+
+        def _track_balance_update(*args, **kwargs):
+            nonlocal balance_updated
+            balance_updated = True
+            return orig_update_bal(*args, **kwargs)
+
+        monkeypatch.setattr(AccountRepository, "get_for_update", _inject_concurrent_reversal_before_lock)
+        monkeypatch.setattr(AccountRepository, "update_balance_optimistic", _track_balance_update)
+        with pytest.raises(TransactionReversalError):
+            service.reverse_transaction(dep_txn.transaction_uid)
+        monkeypatch.undo()
+        assert balance_updated is False

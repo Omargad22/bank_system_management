@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, TypeVar
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.enums import (
@@ -98,7 +99,34 @@ class BankingService:
     def _normalize_uid(self, transaction_uid: str) -> str:
         if not isinstance(transaction_uid, str) or not transaction_uid.strip():
             raise ValidationError("transaction_uid must be a non-empty string.")
-        return transaction_uid.strip()
+        cleaned = transaction_uid.strip()
+        if len(cleaned) > 36:
+            raise ValidationError("transaction_uid cannot exceed 36 characters.")
+        return cleaned
+
+    def _normalize_actor(self, actor: str) -> str:
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationError("actor must be a non-empty string.")
+        cleaned = actor.strip()
+        if len(cleaned) > 128:
+            raise ValidationError("actor cannot exceed 128 characters.")
+        return cleaned
+
+    def _normalize_text_or_default(
+        self,
+        value: str,
+        field_name: str,
+        default: str,
+        max_length: int = 500,
+    ) -> str:
+        if not isinstance(value, str):
+            raise ValidationError(f"{field_name} must be a string.")
+        cleaned = value.strip()
+        if len(cleaned) > max_length:
+            raise ValidationError(
+                f"{field_name} cannot exceed {max_length} characters."
+            )
+        return cleaned or default
 
     def _normalize_non_negative_interest_rate(self, rate: Any) -> Decimal:
         rate_dec = quantize_interest_rate(rate)
@@ -175,15 +203,45 @@ class BankingService:
         return account
 
     def _require_transaction(
-        self, txn_repo: TransactionRepository, transaction_uid: str
+        self,
+        txn_repo: TransactionRepository,
+        transaction_uid: str,
+        *,
+        populate_existing: bool = False,
     ) -> TransactionModel:
-        txn = txn_repo.get_by_uid(transaction_uid)
+        txn = txn_repo.get_by_uid(
+            transaction_uid, populate_existing=populate_existing
+        )
         if txn is None:
             raise TransactionNotFoundError(
                 f"Transaction {transaction_uid!r} was not found.",
                 details={"transaction_uid": transaction_uid},
             )
         return txn
+
+    def _check_idempotency_integrity_error(
+        self, exc: IntegrityError, idempotency_key: str
+    ) -> DuplicateTransactionError | None:
+        existing_uid: str | None = None
+        try:
+            with self.db_manager.session() as check_session:
+                existing = TransactionRepository(check_session).get_by_idempotency_key(
+                    idempotency_key
+                )
+                if existing is not None:
+                    existing_uid = existing.transaction_uid
+        except Exception:
+            existing_uid = None
+
+        if existing_uid is not None or "idempotency_key" in str(exc).lower():
+            details: dict[str, Any] = {"idempotency_key": idempotency_key}
+            if existing_uid is not None:
+                details["existing_transaction_uid"] = existing_uid
+            return DuplicateTransactionError(
+                f"Duplicate transaction for idempotency key {idempotency_key!r}.",
+                details=details,
+            )
+        return None
 
     def _record_audit_outside_rollback(
         self,
@@ -225,10 +283,28 @@ class BankingService:
         fn: Callable[[Session], _T],
         entity_type: str = "bank_account",
         failure_details: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> _T:
         try:
             with self.db_manager.transaction() as session:
                 return fn(session)
+        except IntegrityError as exc:
+            translated: Exception = exc
+            if idempotency_key is not None:
+                dup_err = self._check_idempotency_integrity_error(exc, idempotency_key)
+                if dup_err is not None:
+                    translated = dup_err
+            self._record_audit_outside_rollback(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action=action,
+                actor=actor,
+                exc=translated,
+                details=failure_details,
+            )
+            if translated is not exc:
+                raise translated from exc
+            raise
         except Exception as exc:
             self._record_audit_outside_rollback(
                 entity_type=entity_type,
@@ -248,6 +324,7 @@ class BankingService:
         action: AuditAction,
         actor: str,
         fn: Callable[[Session], _T],
+        idempotency_key: str | None = None,
     ) -> _T:
         if record_event:
             return self._run_audited_transaction(
@@ -255,6 +332,7 @@ class BankingService:
                 action=action,
                 actor=actor,
                 fn=fn,
+                idempotency_key=idempotency_key,
             )
         with self.db_manager.session() as session:
             return fn(session)
@@ -558,6 +636,7 @@ class BankingService:
             action=AuditAction.CREATE,
             actor="system",
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def _transition_account_status(
@@ -573,7 +652,12 @@ class BankingService:
     ) -> Account:
         acct_num = self._normalize_account_number(account_number)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        cleaned_reason = reason.strip()
+        clean_actor = self._normalize_actor(actor)
+        clean_actor = self._normalize_actor(actor)
+        clean_desc = self._normalize_text_or_default(
+            reason, "reason", default_description
+        )
+        raw_reason = "" if not reason.strip() else clean_desc
 
         def _op(session: Session) -> Account:
             acc_repo = AccountRepository(session)
@@ -592,14 +676,14 @@ class BankingService:
                 session,
                 updated,
                 transaction_type=transaction_type,
-                description=cleaned_reason or default_description,
-                actor=actor,
+                description=clean_desc,
+                actor=clean_actor,
                 audit_action=AuditAction.STATUS_CHANGE,
                 idempotency_key=idem_key,
                 audit_details={
                     "from_status": prev_status,
                     "to_status": target_status.value,
-                    "reason": cleaned_reason,
+                    "reason": raw_reason,
                 },
             )
             return Account.from_orm(updated)
@@ -607,8 +691,9 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.STATUS_CHANGE,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def close_account(
@@ -680,6 +765,7 @@ class BankingService:
         """Update customer profile and/or mutable account settings."""
         acct_num = self._normalize_account_number(account_number)
         idem_key = self._normalize_idempotency_key(idempotency_key)
+        clean_actor = self._normalize_actor(actor)
 
         cleaned_name = (
             self.validator.validate_customer_name(full_name)
@@ -778,7 +864,7 @@ class BankingService:
                 account_model,
                 transaction_type=TransactionTypeCode.ACCOUNT_UPDATE,
                 description=f"Account updated ({', '.join(updated_fields)})",
-                actor=actor,
+                actor=clean_actor,
                 audit_action=AuditAction.UPDATE,
                 idempotency_key=idem_key,
                 audit_details={"updated_fields": updated_fields},
@@ -788,8 +874,9 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.UPDATE,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def authenticate_account(self, account_number: str, pin: str) -> Account:
@@ -836,6 +923,10 @@ class BankingService:
         acct_num = self._normalize_account_number(account_number)
         amount_dec = self.validator.validate_positive_amount(amount)
         idem_key = self._normalize_idempotency_key(idempotency_key)
+        clean_desc = self._normalize_text_or_default(
+            description, "description", "Cash deposit"
+        )
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> Transaction:
             acc_repo = AccountRepository(session)
@@ -849,16 +940,17 @@ class BankingService:
                 account_model,
                 delta=amount_dec,
                 transaction_type=TransactionTypeCode.CASH_DEPOSIT,
-                description=description.strip() or "Cash deposit",
-                actor=actor,
+                description=clean_desc,
+                actor=clean_actor,
                 idempotency_key=idem_key,
             )
 
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def withdraw(
@@ -873,6 +965,10 @@ class BankingService:
         acct_num = self._normalize_account_number(account_number)
         amount_dec = self.validator.validate_positive_amount(amount)
         idem_key = self._normalize_idempotency_key(idempotency_key)
+        clean_desc = self._normalize_text_or_default(
+            description, "description", "Cash withdrawal"
+        )
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> Transaction:
             acc_repo = AccountRepository(session)
@@ -886,16 +982,17 @@ class BankingService:
                 account_model,
                 delta=-amount_dec,
                 transaction_type=TransactionTypeCode.CASH_WITHDRAWAL,
-                description=description.strip() or "Cash withdrawal",
-                actor=actor,
+                description=clean_desc,
+                actor=clean_actor,
                 idempotency_key=idem_key,
             )
 
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def transfer(
@@ -917,7 +1014,10 @@ class BankingService:
             )
         amount_dec = self.validator.validate_positive_amount(amount)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        clean_desc = description.strip() or "Internal transfer"
+        clean_desc = self._normalize_text_or_default(
+            description, "description", "Internal transfer"
+        )
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> tuple[Transaction, Transaction]:
             acc_repo = AccountRepository(session)
@@ -999,7 +1099,7 @@ class BankingService:
                 entity_type="bank_account",
                 entity_id=src_num,
                 action=AuditAction.TRANSACTION,
-                actor=actor,
+                actor=clean_actor,
                 status="SUCCESS",
                 details={
                     "target_account": tgt_num,
@@ -1017,9 +1117,10 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=src_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
             failure_details={"target_account": tgt_num, "amount": str(amount_dec)},
+            idempotency_key=idem_key,
         )
 
     def interbank_transfer(
@@ -1052,7 +1153,10 @@ class BankingService:
         total_debit = quantize_money(amount_dec + fee_dec)
         idem_key = self._normalize_idempotency_key(idempotency_key)
         combined_ref = f"{bank_code.upper()}:{ext_ref}"
-        clean_desc = description.strip() or "Interbank transfer"
+        clean_desc = self._normalize_text_or_default(
+            description, "description", "Interbank transfer"
+        )
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> tuple[Transaction, Transaction | None]:
             acc_repo = AccountRepository(session)
@@ -1102,7 +1206,7 @@ class BankingService:
                 entity_type="bank_account",
                 entity_id=src_num,
                 action=AuditAction.TRANSACTION,
-                actor=actor,
+                actor=clean_actor,
                 status="SUCCESS",
                 details={
                     "external_account_ref": combined_ref,
@@ -1120,9 +1224,10 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=src_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
             failure_details={"external_account_ref": combined_ref, "amount": str(amount_dec)},
+            idempotency_key=idem_key,
         )
 
     # ------------------------------------------------------------------
@@ -1137,6 +1242,7 @@ class BankingService:
     ) -> BalanceInquiryResult:
         """Retrieve current and available account balance, optionally recording an event."""
         acct_num = self._normalize_account_number(account_number)
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> BalanceInquiryResult:
             account_model = self._require_account(AccountRepository(session), acct_num)
@@ -1147,7 +1253,7 @@ class BankingService:
                     account_model,
                     transaction_type=TransactionTypeCode.BALANCE_INQUIRY,
                     description="Balance inquiry",
-                    actor=actor,
+                    actor=clean_actor,
                     audit_action=AuditAction.TRANSACTION,
                 )
             return BalanceInquiryResult(
@@ -1167,7 +1273,7 @@ class BankingService:
             record_event=record_event,
             entity_id=acct_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
         )
 
@@ -1308,6 +1414,9 @@ class BankingService:
                 )
                 opening_balance = carried
                 closing_balance = carried
+            elif end_dt is not None:
+                opening_balance = Decimal("0.00")
+                closing_balance = Decimal("0.00")
             else:
                 opening_balance = quantize_money(account_model.balance)
                 closing_balance = opening_balance
@@ -1429,6 +1538,7 @@ class BankingService:
             action=AuditAction.TRANSACTION,
             actor="customer",
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     # ------------------------------------------------------------------
@@ -1495,6 +1605,7 @@ class BankingService:
         acct_num = self._normalize_account_number(account_number)
         valid_days = self._validate_days(days)
         idem_key = self._normalize_idempotency_key(idempotency_key)
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> Transaction:
             acc_repo = AccountRepository(session)
@@ -1512,7 +1623,7 @@ class BankingService:
                 delta=interest,
                 transaction_type=TransactionTypeCode.INTEREST_CREDIT,
                 description=f"Interest credited for {valid_days} days at {annual_rate}",
-                actor=actor,
+                actor=clean_actor,
                 idempotency_key=idem_key,
                 audit_details={"days": valid_days, "annual_rate": str(annual_rate)},
             )
@@ -1520,8 +1631,9 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def deduct_service_fee(
@@ -1536,7 +1648,10 @@ class BankingService:
         acct_num = self._normalize_account_number(account_number)
         amount_dec = self.validator.validate_positive_amount(amount)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        clean_reason = reason.strip() or "Account service fee"
+        clean_reason = self._normalize_text_or_default(
+            reason, "reason", "Account service fee"
+        )
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> Transaction:
             acc_repo = AccountRepository(session)
@@ -1557,7 +1672,7 @@ class BankingService:
                 delta=-amount_dec,
                 transaction_type=TransactionTypeCode.SERVICE_FEE,
                 description=clean_reason,
-                actor=actor,
+                actor=clean_actor,
                 idempotency_key=idem_key,
                 audit_details={"reason": clean_reason},
             )
@@ -1565,8 +1680,9 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=acct_num,
             action=AuditAction.TRANSACTION,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def process_refund(
@@ -1580,14 +1696,25 @@ class BankingService:
         """Process a partial or full refund against an eligible completed debit transaction."""
         uid = self._normalize_uid(original_transaction_uid)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        clean_reason = reason.strip() or "Refund"
+        clean_reason = self._normalize_text_or_default(reason, "reason", "Refund")
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> Transaction:
             acc_repo = AccountRepository(session)
             txn_repo = TransactionRepository(session)
             self._ensure_idempotency(txn_repo, idem_key)
 
-            orig_txn = self._require_transaction(txn_repo, uid)
+            discovered_txn = self._require_transaction(txn_repo, uid)
+            account_num = acc_repo.get_account_number_by_id(discovered_txn.account_id)
+            if account_num is None:
+                raise AccountNotFoundError(
+                    f"Account ID {discovered_txn.account_id} was not found."
+                )
+
+            account_model = self._require_account(acc_repo, account_num, for_update=True)
+
+            # Re-fetch transaction and refund totals after acquiring the account lock
+            orig_txn = self._require_transaction(txn_repo, uid, populate_existing=True)
             already_refunded = txn_repo.get_refunded_total(orig_txn.id)
 
             if amount is None:
@@ -1604,15 +1731,6 @@ class BankingService:
             refund_dec = self.validator.validate_refund(
                 orig_txn, requested, already_refunded
             )
-
-            base_account = acc_repo.get_by_id(orig_txn.account_id)
-            if base_account is None:
-                raise AccountNotFoundError(
-                    f"Account ID {orig_txn.account_id} was not found."
-                )
-            account_model = self._require_account(
-                acc_repo, base_account.account_number, for_update=True
-            )
             self.validator.validate_account_active(account_model)
 
             return self._post_balance_mutation(
@@ -1620,8 +1738,8 @@ class BankingService:
                 account_model,
                 delta=refund_dec,
                 transaction_type=TransactionTypeCode.REFUND,
-                description=f"{clean_reason} ({orig_txn.reference_code})",
-                actor=actor,
+                description=f"{clean_reason} ({orig_txn.reference_code})"[:500],
+                actor=clean_actor,
                 audit_action=AuditAction.REFUND,
                 idempotency_key=idem_key,
                 related_transaction_id=orig_txn.id,
@@ -1634,22 +1752,31 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=uid,
             action=AuditAction.REFUND,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     def _resolve_paired_transfer_leg(
-        self, txn_repo: TransactionRepository, orig_txn: TransactionModel
+        self,
+        txn_repo: TransactionRepository,
+        orig_txn: TransactionModel,
+        *,
+        populate_existing: bool = False,
     ) -> TransactionModel | None:
         transfer_types = {
             TransactionTypeCode.INTERNAL_TRANSFER_OUT.value,
             TransactionTypeCode.INTERNAL_TRANSFER_IN.value,
         }
         if orig_txn.related_transaction_id is not None:
-            candidate = txn_repo.get_by_id(orig_txn.related_transaction_id)
+            candidate = txn_repo.get_by_id(
+                orig_txn.related_transaction_id, populate_existing=populate_existing
+            )
             if candidate is not None and candidate.transaction_type_ref.code in transfer_types:
                 return candidate
-        for rel in txn_repo.list_related_transactions(orig_txn.id):
+        for rel in txn_repo.list_related_transactions(
+            orig_txn.id, populate_existing=populate_existing
+        ):
             if rel.transaction_type_ref.code in transfer_types:
                 return rel
         return None
@@ -1659,38 +1786,52 @@ class BankingService:
         session: Session,
         acc_repo: AccountRepository,
         txn_repo: TransactionRepository,
-        orig_txn: TransactionModel,
+        discovered_txn: TransactionModel,
         *,
         uid: str,
         reason: str,
         actor: str,
         idem_key: str | None,
     ) -> list[Transaction]:
-        paired_txn = self._resolve_paired_transfer_leg(txn_repo, orig_txn)
-        legs = [orig_txn]
-        if paired_txn is not None:
-            self.validator.validate_reversal(paired_txn)
-            if txn_repo.get_refunded_total(paired_txn.id) > Decimal("0.00"):
-                raise TransactionReversalError(
-                    f"Cannot reverse transfer leg {paired_txn.transaction_uid} because it already has refunds.",
-                    details={"transaction_uid": paired_txn.transaction_uid},
-                )
-            legs.append(paired_txn)
+        discovered_paired = self._resolve_paired_transfer_leg(txn_repo, discovered_txn)
+        discovery_legs = (
+            [discovered_txn, discovered_paired]
+            if discovered_paired is not None
+            else [discovered_txn]
+        )
 
         account_numbers: list[str] = []
-        for leg in legs:
-            base_acc = acc_repo.get_by_id(leg.account_id)
-            if base_acc is None:
+        for leg in discovery_legs:
+            acct_num = acc_repo.get_account_number_by_id(leg.account_id)
+            if acct_num is None:
                 raise AccountNotFoundError(
                     f"Account ID {leg.account_id} was not found."
                 )
-            account_numbers.append(base_acc.account_number)
+            account_numbers.append(acct_num)
 
         locked = acc_repo.get_many_for_update_ordered(account_numbers)
         locked_by_id = {acc.id: acc for acc in locked}
+
+        # Re-fetch fresh transaction rows after acquiring ordered account locks
+        orig_txn = self._require_transaction(txn_repo, uid, populate_existing=True)
+        paired_txn = self._resolve_paired_transfer_leg(
+            txn_repo, orig_txn, populate_existing=True
+        )
+        legs = [orig_txn, paired_txn] if paired_txn is not None else [orig_txn]
+
         leg_accounts: dict[int, BankAccountModel] = {}
         for leg in legs:
-            acc_model = locked_by_id[leg.account_id]
+            self.validator.validate_reversal(leg)
+            if txn_repo.get_refunded_total(leg.id) > Decimal("0.00"):
+                raise TransactionReversalError(
+                    f"Cannot reverse transfer leg {leg.transaction_uid} because it already has refunds.",
+                    details={"transaction_uid": leg.transaction_uid},
+                )
+            acc_model = locked_by_id.get(leg.account_id)
+            if acc_model is None:
+                raise AccountNotFoundError(
+                    f"Account ID {leg.account_id} was not found."
+                )
             self.validator.validate_account_active(acc_model)
             leg_accounts[leg.id] = acc_model
 
@@ -1722,10 +1863,12 @@ class BankingService:
             delta = deltas[leg.id]
             bal_before = before_snapshot[leg.id]
             bal_after = quantize_money(bal_before + delta)
+            ref_code = leg.reference_code
+            counterparty_id = leg.counterparty_account_id
             txn_repo.mark_reversed(leg)
             rev_model = txn_repo.create(
                 account_id=acc_model.id,
-                counterparty_account_id=leg.counterparty_account_id,
+                counterparty_account_id=counterparty_id,
                 transaction_type=TransactionTypeCode.TRANSACTION_REVERSAL,
                 amount=abs(delta),
                 currency=acc_model.currency,
@@ -1733,7 +1876,7 @@ class BankingService:
                 balance_after=bal_after,
                 related_transaction_id=leg.id,
                 idempotency_key=idem_key if idx == 0 else None,
-                description=f"Reversal of {leg.reference_code}: {reason}",
+                description=f"Reversal of {ref_code}: {reason}"[:500],
             )
             reversals.append(Transaction.from_orm(rev_model))
 
@@ -1761,23 +1904,17 @@ class BankingService:
         """Atomically reverse a completed single-leg or dual-leg internal transfer transaction."""
         uid = self._normalize_uid(original_transaction_uid)
         idem_key = self._normalize_idempotency_key(idempotency_key)
-        clean_reason = reason.strip() or "Reversal"
+        clean_reason = self._normalize_text_or_default(reason, "reason", "Reversal")
+        clean_actor = self._normalize_actor(actor)
 
         def _op(session: Session) -> list[Transaction]:
             acc_repo = AccountRepository(session)
             txn_repo = TransactionRepository(session)
             self._ensure_idempotency(txn_repo, idem_key)
 
-            orig_txn = self._require_transaction(txn_repo, uid)
-            self.validator.validate_reversal(orig_txn)
-            if txn_repo.get_refunded_total(orig_txn.id) > Decimal("0.00"):
-                raise TransactionReversalError(
-                    f"Cannot reverse transaction {uid} because it already has completed refunds.",
-                    details={"transaction_uid": uid},
-                )
-
-            orig_type = TransactionTypeCode(orig_txn.transaction_type_ref.code)
-            if orig_type in (
+            discovered_txn = self._require_transaction(txn_repo, uid)
+            discovered_type = TransactionTypeCode(discovered_txn.transaction_type_ref.code)
+            if discovered_type in (
                 TransactionTypeCode.INTERNAL_TRANSFER_OUT,
                 TransactionTypeCode.INTERNAL_TRANSFER_IN,
             ):
@@ -1785,23 +1922,32 @@ class BankingService:
                     session,
                     acc_repo,
                     txn_repo,
-                    orig_txn,
+                    discovered_txn,
                     uid=uid,
                     reason=clean_reason,
-                    actor=actor,
+                    actor=clean_actor,
                     idem_key=idem_key,
                 )
 
-            base_acc = acc_repo.get_by_id(orig_txn.account_id)
-            if base_acc is None:
+            account_num = acc_repo.get_account_number_by_id(discovered_txn.account_id)
+            if account_num is None:
                 raise AccountNotFoundError(
-                    f"Account ID {orig_txn.account_id} was not found."
+                    f"Account ID {discovered_txn.account_id} was not found."
                 )
-            account_model = self._require_account(
-                acc_repo, base_acc.account_number, for_update=True
-            )
+            account_model = self._require_account(acc_repo, account_num, for_update=True)
+
+            # Re-fetch transaction and refund totals after acquiring account lock
+            orig_txn = self._require_transaction(txn_repo, uid, populate_existing=True)
+            self.validator.validate_reversal(orig_txn)
+            if txn_repo.get_refunded_total(orig_txn.id) > Decimal("0.00"):
+                raise TransactionReversalError(
+                    f"Cannot reverse transaction {uid} because it already has completed refunds.",
+                    details={"transaction_uid": uid},
+                )
+
             self.validator.validate_account_active(account_model)
 
+            orig_type = TransactionTypeCode(orig_txn.transaction_type_ref.code)
             orig_amount = quantize_money(orig_txn.amount)
             is_credit_original = orig_type in (
                 TransactionTypeCode.CASH_DEPOSIT,
@@ -1814,18 +1960,21 @@ class BankingService:
             else:
                 delta = orig_amount
 
+            ref_code = orig_txn.reference_code
+            ext_ref = orig_txn.external_account_ref
+            orig_id = orig_txn.id
             txn_repo.mark_reversed(orig_txn)
             rev_txn = self._post_balance_mutation(
                 session,
                 account_model,
                 delta=delta,
                 transaction_type=TransactionTypeCode.TRANSACTION_REVERSAL,
-                description=f"Reversal of {orig_txn.reference_code}: {clean_reason}",
-                actor=actor,
+                description=f"Reversal of {ref_code}: {clean_reason}"[:500],
+                actor=clean_actor,
                 audit_action=AuditAction.REVERSAL,
                 idempotency_key=idem_key,
-                related_transaction_id=orig_txn.id,
-                external_account_ref=orig_txn.external_account_ref,
+                related_transaction_id=orig_id,
+                external_account_ref=ext_ref,
                 audit_details={
                     "original_transaction_uid": uid,
                     "reason": clean_reason,
@@ -1836,8 +1985,9 @@ class BankingService:
         return self._run_audited_transaction(
             entity_id=uid,
             action=AuditAction.REVERSAL,
-            actor=actor,
+            actor=clean_actor,
             fn=_op,
+            idempotency_key=idem_key,
         )
 
     # ------------------------------------------------------------------
